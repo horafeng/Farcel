@@ -57,6 +57,30 @@ class ModelicaBuildInspectionStoreTests(unittest.TestCase):
         (package / ".farcel-modelica-staging").unlink()
         self.assertIs(self.store.inspect(self.root, BUILD_ID).state, ModelicaBuildStatus.CORRUPTED)
 
+    def test_marker_directory_is_rejected_without_removal(self) -> None:
+        package = self.package()
+        marker = package / ".farcel-modelica-staging"
+        marker.unlink()
+        marker.mkdir()
+        (marker / "keep").write_text("user data")
+        self.assertIs(self.store.inspect(self.root, BUILD_ID).state, ModelicaBuildStatus.UNKNOWN)
+        self.assertEqual("user data", (marker / "keep").read_text())
+
+    def test_missing_source_reports_presence_separately(self) -> None:
+        package = self.package()
+        (package / "source/model.mo").unlink()
+        result = self.store.inspect(self.root, BUILD_ID)
+        self.assertIs(result.state, ModelicaBuildStatus.CORRUPTED)
+        self.assertFalse(result.source_exists)
+        self.assertTrue(result.fmu_exists)
+
+    def test_fmu_directory_is_rejected(self) -> None:
+        package = self.package()
+        fmu = package / "model/model.fmu"
+        fmu.unlink()
+        fmu.mkdir()
+        self.assertIs(self.store.inspect(self.root, BUILD_ID).state, ModelicaBuildStatus.UNKNOWN)
+
     def test_reparse_attribute_is_rejected_without_link_privileges(self) -> None:
         class Reparse:
             st_mode = 0o40755

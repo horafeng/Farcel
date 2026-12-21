@@ -76,6 +76,16 @@ class ModelicaBuildInspectionTests(unittest.TestCase):
                 self.repo.load_with_revision.return_value = ProjectRevision(project, "d" * 64)
                 self.assertIs(self.inspect().status, ModelicaBuildStatus.CONFLICTED)
 
+    def test_missing_link_and_reserved_asset_collision_are_conflicts(self) -> None:
+        cases = (
+            replace(self.project, model_assets=()),
+            SimulationProject("p", "P", (ModelAsset(f"modelica-build-{ID}", "other", "models/other.fmu", "e" * 64),)),
+        )
+        for project in cases:
+            with self.subTest(project=project):
+                self.repo.load_with_revision.return_value = ProjectRevision(project, "d" * 64)
+                self.assertIs(self.inspect().status, ModelicaBuildStatus.CONFLICTED)
+
     def test_source_mismatch_invalid_hash_and_missing_cs(self) -> None:
         self.store.inspect.return_value = replace(self.files, source_sha256="e" * 64)
         self.assertIs(self.inspect().source_hash_status, HistoricalHashStatus.MISMATCH)
