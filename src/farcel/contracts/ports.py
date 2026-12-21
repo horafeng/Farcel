@@ -108,6 +108,16 @@ class ModelicaAssetStore(Protocol):
 
 
 class ModelicaBuildInspectionStore(Protocol):
+    def project_root(self, path: Path, build_id: str) -> Path: ...
+
+    def document_identity(self, project_root: Path) -> tuple[int, ...]: ...
+
+    def reference_identities(
+        self, project_root: Path, paths: tuple[str, ...]
+    ) -> tuple[tuple[int, int] | None, ...] | None:
+        """One identity per path (None for absent), or None if unsafe to compare."""
+        ...
+
     def inspect(self, project_root: Path, build_id: str) -> ModelicaBuildFiles: ...
 
 

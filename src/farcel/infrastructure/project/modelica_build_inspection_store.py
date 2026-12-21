@@ -11,6 +11,7 @@ import stat
 from farcel.contracts.errors import EngineError, ErrorCode
 from farcel.contracts.modelica_inspection import ModelicaBuildFiles, ModelicaBuildStatus
 from farcel.contracts.models import ValidationIssue
+from farcel.contracts.project_paths import project_relative_path_issue
 
 
 _ID = re.compile(r"[0-9a-f]{32}")
@@ -60,17 +61,88 @@ def _read(path: Path, *, marker: bool = False) -> str:
     return contents.decode("utf-8") if marker else digest.hexdigest()
 
 
+def _check_id(build_id: str) -> None:
+    if not isinstance(build_id, str) or _ID.fullmatch(build_id) is None:
+        raise EngineError(ErrorCode.CONFIG_ERROR, "build_id 必须是 32 位小写十六进制。", {"field": "build_id"})
+
+
+def _check_parts(parts: tuple[str, ...]) -> None:
+    if ".." in parts:
+        raise ValueError("路径不能包含上级目录")
+    if os.name == "nt":
+        is_reserved = getattr(os.path, "isreserved", None)
+        for part in parts:
+            reserved = is_reserved(part) if is_reserved else Path(part).is_reserved()
+            if ":" in part or part.endswith((" ", ".")) or reserved:
+                raise ValueError("路径含有不安全的 Windows 文件名")
+
+
+def _check_root(root: Path) -> os.stat_result:
+    if not root.is_absolute() or root.drive.startswith("\\\\"):
+        raise ValueError("需要本地绝对路径")
+    _check_parts(root.parts[1:])
+    for parent in reversed(root.parents):
+        _safe_stat(parent, True)
+    return _safe_stat(root, True)
+
+
+def _reference_identity(root: Path, relative: str) -> tuple[int, int] | None:
+    if project_relative_path_issue(relative) is not None:
+        raise ValueError("无效的项目相对路径")
+    parts = tuple(relative.split("/"))
+    _check_parts(parts)
+    path = root
+    try:
+        for part in parts[:-1]:
+            path = path / part
+            _safe_stat(path, True)
+        info = _safe_stat(path / parts[-1], False)
+    except FileNotFoundError:
+        return None
+    if not info.st_ino:
+        raise ValueError("文件系统未提供文件标识")
+    return info.st_dev, info.st_ino
+
+
 class LocalModelicaBuildInspectionStore:
-    def inspect(self, project_root: Path, build_id: str) -> ModelicaBuildFiles:
-        if not isinstance(build_id, str) or _ID.fullmatch(build_id) is None:
-            raise EngineError(ErrorCode.CONFIG_ERROR, "build_id 必须是 32 位小写十六进制。", {"field": "build_id"})
+    def project_root(self, path: Path, build_id: str) -> Path:
+        _check_id(build_id)
         try:
-            root = Path(os.path.abspath(project_root))
-            # Check every existing root component without resolving links first.
-            chain = list(root.parents)[::-1] + [root]
-            for component in chain:
-                _safe_stat(component, True)
-        except (OSError, ValueError, TypeError) as exc:
+            if not path.is_absolute():
+                if path.anchor:
+                    raise ValueError("不支持依赖当前盘符或盘符工作目录的路径")
+                _check_parts(path.parts)
+                path = Path.cwd() / path
+            _check_root(path)
+            return path
+        except (OSError, ValueError) as exc:
+            raise EngineError(ErrorCode.PROJECT_IO_ERROR, "无法安全访问 Project 目录。", {"diagnostic": str(exc)}) from None
+
+    def document_identity(self, project_root: Path) -> tuple[int, ...]:
+        try:
+            root = _check_root(project_root)
+            document = _safe_stat(project_root / "project.json", False)
+            if document.st_nlink != 1 or not document.st_ino:
+                raise ValueError("无法确认 project.json 的唯一文件身份")
+            return (root.st_dev, root.st_ino, *_identity(document))
+        except (OSError, ValueError) as exc:
+            raise EngineError(ErrorCode.PROJECT_IO_ERROR, "无法安全访问 project.json。", {"diagnostic": str(exc)}) from None
+
+    def reference_identities(
+        self, project_root: Path, paths: tuple[str, ...]
+    ) -> tuple[tuple[int, int] | None, ...] | None:
+        try:
+            _check_root(project_root)
+            return tuple(_reference_identity(project_root, path) for path in paths)
+        except (OSError, ValueError):
+            return None
+
+    def inspect(self, project_root: Path, build_id: str) -> ModelicaBuildFiles:
+        _check_id(build_id)
+        root = project_root
+        try:
+            _check_root(root)
+        except (OSError, ValueError) as exc:
             raise EngineError(ErrorCode.PROJECT_IO_ERROR, "无法安全访问 Project 目录。", {"diagnostic": str(exc)}) from None
 
         def locate(parent_name: str) -> Path | None:

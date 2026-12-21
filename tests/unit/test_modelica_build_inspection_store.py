@@ -42,6 +42,11 @@ class ModelicaBuildInspectionStoreTests(unittest.TestCase):
                 self.store.inspect(self.root, value)
         self.assertEqual([], list(self.root.iterdir()))
 
+    def test_parent_rejected_before_filesystem_lookup(self) -> None:
+        with patch.object(Path, "lstat", side_effect=AssertionError("unexpected lookup")):
+            with self.assertRaises(EngineError):
+                self.store.inspect(self.root / "link/..", BUILD_ID)
+
     def test_marker_and_layout_fail_closed(self) -> None:
         package = self.package()
         marker = package / ".farcel-modelica-staging"

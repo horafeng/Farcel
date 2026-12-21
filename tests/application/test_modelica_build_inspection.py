@@ -23,6 +23,9 @@ class ModelicaBuildInspectionTests(unittest.TestCase):
         self.project = SimulationProject("p", "P", (self.asset,), schema_version="1.1", modelica_build_provenance=(self.provenance,))
         self.files = ModelicaBuildFiles(ModelicaBuildStatus.PUBLISHED_UNREGISTERED, True, True, "c" * 64, "b" * 64)
         self.store, self.repo, self.importer = Mock(), Mock(), Mock()
+        self.store.project_root.return_value = Path("project")
+        self.store.document_identity.return_value = (1, 2)
+        self.store.reference_identities.return_value = ((1, 3), (1, 4))
         self.store.inspect.return_value = self.files
         self.repo.load_with_revision.return_value = ProjectRevision(self.project, "d" * 64)
         self.importer.load.return_value = ModelMetadata("m", "fmu", "2.0", "Model", (InterfaceType.CO_SIMULATION,), interface_capabilities=(InterfaceCapability(InterfaceType.CO_SIMULATION, can_execute=False), InterfaceCapability(InterfaceType.MODEL_EXCHANGE, can_execute=True)))
@@ -103,3 +106,37 @@ class ModelicaBuildInspectionTests(unittest.TestCase):
         self.assertIs(result.status, ModelicaBuildStatus.CONFLICTED)
         self.assertIsNone(result.metadata)
         self.assertIs(result.fmu_hash_status, HistoricalHashStatus.NOT_CHECKED)
+
+    def test_registered_without_published_package_even_when_staging(self) -> None:
+        for state in (ModelicaBuildStatus.STAGING, ModelicaBuildStatus.NOT_FOUND):
+            with self.subTest(state=state):
+                self.store.inspect.return_value = ModelicaBuildFiles(state)
+                result = self.inspect()
+                self.assertIs(result.status, ModelicaBuildStatus.CORRUPTED)
+                self.assertIn("REGISTERED_PACKAGE_MISSING", [i.code for i in result.issues])
+                self.assertIsNone(result.metadata)
+        self.importer.load.assert_not_called()
+
+    def test_staging_and_duplicate_without_registration(self) -> None:
+        self.repo.load_with_revision.return_value = ProjectRevision(SimulationProject("p", "P"), "d" * 64)
+        for state in (ModelicaBuildStatus.STAGING, ModelicaBuildStatus.CONFLICTED):
+            self.store.inspect.return_value = ModelicaBuildFiles(state)
+            self.assertIs(self.inspect().status, state)
+        self.importer.load.assert_not_called()
+
+    def test_other_provenance_sharing_asset_invalidates_hash_matches(self) -> None:
+        other = replace(self.provenance, build_id="f" * 32)
+        project = replace(self.project, modelica_build_provenance=(self.provenance, other))
+        self.repo.load_with_revision.return_value = ProjectRevision(project, "d" * 64)
+        result = self.inspect()
+        self.assertIs(result.status, ModelicaBuildStatus.CONFLICTED)
+        self.assertIsNone(result.metadata)
+        self.assertIs(result.fmu_hash_status, HistoricalHashStatus.NOT_CHECKED)
+        self.assertIs(result.source_hash_status, HistoricalHashStatus.NOT_CHECKED)
+        self.importer.load.assert_not_called()
+
+    def test_generated_id_collision_with_existing_legacy_registration(self) -> None:
+        other = replace(self.asset, asset_id=f"modelica-build-{ID}", relative_path="models/other.fmu")
+        project = replace(self.project, model_assets=(self.asset, other))
+        self.repo.load_with_revision.return_value = ProjectRevision(project, "d" * 64)
+        self.assertIs(self.inspect().status, ModelicaBuildStatus.CONFLICTED)
