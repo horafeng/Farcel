@@ -46,4 +46,11 @@ GUI 应展示状态、issues 以及当前和历史散列的区别，不自行扫
 
 本阶段新增文件系统单元、application 状态及使用仓库真实 FMI 2 CS fixture 的公开 API 测试；
 该 fixture 是检查用途，不能宣称它来自真实 OMC 编译。普通测试不要求 OMC 或 PySide6。
+实现提交 `5425f8827ba34606ab6dcbd6e3185d1f9229734a` 的
+[Windows 默认 CI](https://github.com/horafeng/Farcel/actions/runs/50755120496) 在 Python 3.10
+和 3.13 各运行 894 项、16 项跳过，均成功；同一提交的
+[真实 OMC CI](https://github.com/horafeng/Farcel/actions/runs/50755120494) 使用
+OpenModelica 1.26.3，31 项真实门禁测试全部通过、0 项跳过，并上传诊断日志。后续补充测试
+未更改生产代码。
+
 下一阶段候选是单独审查 manifest 的可信来源和显式、幂等恢复登记；本阶段没有实现这些功能。
