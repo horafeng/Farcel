@@ -25,6 +25,10 @@ PySide6 GUI 已合并或已完成验收。
 
 ## GUI 工作流
 
+`backend.inspect_project_modelica_build(project_root, build_id)` 可只读检查一个构建包；这是同步磁盘
+I/O，应在 GUI 工作线程执行。状态和历史散列语义见 `PHASE_9_7B_MODELICA_BUILD_INSPECTION.md`；
+结果不授权恢复或删除。
+
 1. 调用 `backend.get_modelica_environment(compiler_path=...)` 显示 `AVAILABLE`、`NOT_FOUND` 或
    `UNUSABLE` 的中文诊断。
 2. 用户选择 `.mo`、模型名和独立输出目录时，在工作线程调用

@@ -18,6 +18,7 @@ from farcel.application.graph_runtime_factory import GraphRuntimeBindingsFactory
 from farcel.application.graph_validation import GraphValidator
 from farcel.application.modelica_service import ModelicaService
 from farcel.application.project_modelica_service import ProjectModelicaService
+from farcel.application.modelica_build_inspection import ModelicaBuildInspectionService
 from farcel.application.project_schema_migration import ProjectSchemaMigrationService
 from farcel.application.distributed_execution import DistributedGraphExecutor
 from farcel.application.execution_plan import ExecutionPlanValidator, resolve_node_placement
@@ -57,6 +58,7 @@ from farcel.contracts.modelica_provenance import (
     ModelicaBuildProvenance,
     ProjectModelicaCompilation,
 )
+from farcel.contracts.modelica_inspection import ModelicaBuildInspection
 from farcel.contracts.graph import (
     GraphSimulationConfig,
     GraphSimulationResult,
@@ -114,6 +116,7 @@ class FarcelEngine:
         modelica_service: ModelicaService | None = None,
         project_modelica_service: ProjectModelicaService | None = None,
         project_schema_migration_service: ProjectSchemaMigrationService | None = None,
+        modelica_build_inspection_service: ModelicaBuildInspectionService | None = None,
     ) -> None:
         self._importer = importer
         self._project_repository = project_repository
@@ -126,6 +129,7 @@ class FarcelEngine:
         self._modelica_service = modelica_service
         self._project_modelica_service = project_modelica_service
         self._project_schema_migration_service = project_schema_migration_service
+        self._modelica_build_inspection_service = modelica_build_inspection_service
         self._models: dict[str, ModelMetadata] = {}
         self._sessions: dict[str, _SessionRecord] = {}
         self._co_simulation_runner: ExecutionRunner = CoSimulationRunner(session_factory)
@@ -197,6 +201,13 @@ class FarcelEngine:
         metadata = self._importer.load(Path(path))
         self._models[metadata.model_id] = metadata
         return metadata
+
+    def inspect_project_modelica_build(
+        self, project_root: str | Path, build_id: str
+    ) -> ModelicaBuildInspection:
+        if self._modelica_build_inspection_service is None:
+            raise EngineError(ErrorCode.NOT_IMPLEMENTED, "未配置 Modelica 构建检查服务。")
+        return self._modelica_build_inspection_service.inspect(project_root, build_id)
 
     def validate_config(
         self, metadata: ModelMetadata, config: SimulationConfig

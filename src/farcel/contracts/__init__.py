@@ -69,6 +69,9 @@ from farcel.contracts.modelica_provenance import (
     ModelicaSourceSnapshot,
     ModelicaStagingWorkspace,
 )
+from farcel.contracts.modelica_inspection import (
+    HistoricalHashStatus, ModelicaBuildInspection, ModelicaBuildStatus,
+)
 from farcel.contracts.project import (
     LATEST_PROJECT_SCHEMA_VERSION,
     PROJECT_SCHEMA_VERSION,
@@ -150,6 +153,9 @@ __all__ = [
     "ModelicaCompileResult",
     "ModelicaAssetStagingRequest",
     "ModelicaBuildProvenance",
+    "ModelicaBuildInspection",
+    "ModelicaBuildStatus",
+    "HistoricalHashStatus",
     "ModelicaDiagnostic",
     "ModelicaDiagnosticSeverity",
     "ModelicaEnvironmentInfo",

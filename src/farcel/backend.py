@@ -9,6 +9,7 @@ from farcel.application.engine import FarcelEngine
 from farcel.application.modelica_service import ModelicaService
 from farcel.application.modelica_asset_staging import ModelicaAssetStagingService
 from farcel.application.project_modelica_service import ProjectModelicaService
+from farcel.application.modelica_build_inspection import ModelicaBuildInspectionService
 from farcel.application.project_schema_migration import ProjectSchemaMigrationService
 from farcel.application.project_validation import ProjectValidator
 from farcel.distributed_backend import TcpDistributedGraphExecutor
@@ -24,6 +25,7 @@ from farcel.infrastructure.project import (
     LocalJsonProjectRunArtifactRepository,
     LocalModelicaAssetStore,
 )
+from farcel.infrastructure.project.modelica_build_inspection_store import LocalModelicaBuildInspectionStore
 from farcel.infrastructure.openmodelica import (
     OpenModelicaCompiler,
     OpenModelicaEnvironmentDetector,
@@ -72,5 +74,8 @@ def create_backend() -> FarcelEngine:
         project_schema_migration_service=ProjectSchemaMigrationService(
             project_repository,
             project_validator,
+        ),
+        modelica_build_inspection_service=ModelicaBuildInspectionService(
+            LocalModelicaBuildInspectionStore(), project_repository, importer
         ),
     )

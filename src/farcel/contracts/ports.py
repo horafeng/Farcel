@@ -16,6 +16,7 @@ from farcel.contracts.modelica_provenance import (
     ModelicaStagingWorkspace,
     ProjectModelicaCompilation,
 )
+from farcel.contracts.modelica_inspection import ModelicaBuildFiles, ModelicaBuildInspection
 from farcel.contracts.graph import (
     GraphSimulationConfig,
     GraphSimulationResult,
@@ -104,6 +105,10 @@ class ModelicaAssetStore(Protocol):
 
     def discard_published_build(self, project_root: Path, build_id: str) -> None:
         """Remove only a marker-owned build after later validation fails."""
+
+
+class ModelicaBuildInspectionStore(Protocol):
+    def inspect(self, project_root: Path, build_id: str) -> ModelicaBuildFiles: ...
 
 
 class WorkerProtocolSemanticValidator(Protocol):
@@ -321,6 +326,10 @@ class SimulationEngine(Protocol):
     def list_project_modelica_builds(
         self, project: SimulationProject
     ) -> tuple[ModelicaBuildProvenance, ...]: ...
+
+    def inspect_project_modelica_build(
+        self, project_root: str | Path, build_id: str
+    ) -> ModelicaBuildInspection: ...
 
     def load_fmu(self, path: str | Path) -> ModelMetadata: ...
 
