@@ -122,8 +122,8 @@ class ModelicaBuildInspectionStore(Protocol):
 
     def reference_identities(
         self, project_root: Path, paths: tuple[str, ...]
-    ) -> tuple[tuple[int, int] | None, ...] | None:
-        """One identity per path (None for absent), or None if unsafe to compare."""
+    ) -> tuple[tuple[int, ...] | None, ...] | None:
+        """Device, file ID and change attributes per path. None for absent, outer None if unsafe."""
         ...
 
     def inspect(self, project_root: Path, build_id: str) -> ModelicaBuildFiles: ...
@@ -296,6 +296,14 @@ class ProjectRevisionRepository(Protocol):
         project: SimulationProject,
         expected_document_sha256: str,
     ) -> None: ...
+
+
+class ProjectAdoptionRepository(ProjectRevisionRepository, Protocol):
+    """Strict revision reads and exact conditional-save encoding for adoption."""
+
+    def load_adoption_revision(self, project_root: Path) -> ProjectRevision: ...
+
+    def encoded_document_sha256(self, project: SimulationProject) -> str: ...
 
 
 class ProjectSchemaMigrationRepository(Protocol):

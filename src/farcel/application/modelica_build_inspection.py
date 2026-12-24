@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from farcel.application.modelica_provenance_validation import validate_modelica_build_provenance
@@ -13,9 +14,28 @@ from farcel.contracts.modelica_inspection import (
 )
 from farcel.contracts.modelica_provenance import ModelicaBuildProvenance
 from farcel.contracts.models import InterfaceType, ValidationIssue
-from farcel.contracts.ports import ModelImporter, ModelicaBuildInspectionStore, ProjectRevisionRepository
-from farcel.contracts.project import ModelAsset, SimulationProject
+from farcel.contracts.ports import (
+    ModelImporter, ModelicaBuildInspectionStore, ProjectAdoptionRepository, ProjectRevisionRepository,
+)
+from farcel.contracts.project import ModelAsset, ProjectRevision, SimulationProject
 from farcel.contracts.project_paths import is_lowercase_sha256
+
+
+@dataclass(frozen=True, slots=True)
+class _ModelicaBuildObservation:
+    root: Path
+    revision: ProjectRevision
+    document_identity: tuple[int, ...]
+    files: ModelicaBuildFiles
+    inspection: ModelicaBuildInspection
+    paths: tuple[str, ...]
+    identities: tuple[tuple[int, ...] | None, ...] | None
+
+    def invalidated(self) -> _ModelicaBuildObservation:
+        inspection = _changed(self.inspection.build_id, self.revision.project,
+                              self.inspection.package_relative_path)
+        return replace(self, inspection=inspection, files=ModelicaBuildFiles(Status.CONFLICTED),
+                       document_identity=(), paths=(), identities=None)
 
 
 class ModelicaBuildInspectionService:
@@ -23,6 +43,17 @@ class ModelicaBuildInspectionService:
         self._store, self._repository, self._importer = store, repository, importer
 
     def inspect(self, root: str | Path, build_id: str) -> ModelicaBuildInspection:
+        return self._observe(root, build_id, self._repository.load_with_revision).inspection
+
+    def observe_for_adoption(
+        self, root: str | Path, build_id: str, repository: ProjectAdoptionRepository,
+    ) -> _ModelicaBuildObservation:
+        return self._observe(root, build_id, repository.load_adoption_revision, adoption=True)
+
+    def _observe(
+        self, root: str | Path, build_id: str, read: Callable[[Path], ProjectRevision],
+        *, adoption: bool = False,
+    ) -> _ModelicaBuildObservation:
         try:
             path = Path(root)
         except (TypeError, ValueError):
@@ -30,12 +61,17 @@ class ModelicaBuildInspectionService:
 
         root = self._store.project_root(path, build_id)
         document = self._store.document_identity(root)
-        revision = self._repository.load_with_revision(root)
+        revision = read(root)
         project = revision.project
         prefix = f"modelica-builds/build-{build_id}"
         source_path, fmu_path = f"{prefix}/source/model.mo", f"{prefix}/model/model.fmu"
+
+        def changed() -> _ModelicaBuildObservation:
+            return _ModelicaBuildObservation(root, revision, (), ModelicaBuildFiles(Status.CONFLICTED),
+                                             _changed(build_id, project, prefix), (), None)
+
         if self._store.document_identity(root) != document:
-            return _changed(build_id, project, prefix)
+            return changed()
 
         files = self._store.inspect(root, build_id)
         provenance, asset, conflict = _registration(
@@ -48,26 +84,49 @@ class ModelicaBuildInspectionService:
         if files.state is Status.PUBLISHED_UNREGISTERED and not conflict:
             references = self._store.reference_identities(root, paths)
             if references is not None:
-                source, fmu, *others = references
-                if source is None or fmu is None:
-                    return _changed(build_id, project, prefix)
+                if len(references) != len(paths) or None in references[:2]:
+                    return changed()
+                # Compare aliases by physical ID, retain all attributes for drift detection.
+                source, fmu, *others = (item[:2] for item in references if item is not None)
                 conflict = source == fmu or source in others or fmu in others
+                if adoption and files.manifest_status is ManifestStatus.CONSISTENT:
+                    # C2 file order ends in marker, snapshot, FMU and manifest.
+                    if (len(files.identity) != 9 or any(len(item) < 2 or not item[1] for item in files.identity)
+                            or files.identity[0][:2] != document[:2] or len(document) < 4
+                            or files.manifest_identity != (*files.identity[-1], 1)
+                            or files.manifest is None or not is_lowercase_sha256(files.manifest_sha256)
+                            or files.manifest.build_id != build_id
+                            or files.manifest.source.sha256 != files.source_sha256
+                            or files.manifest.fmu.sha256 != files.fmu_sha256
+                            or any(item is not None and (len(item) < 2 or not item[1]) for item in references)):
+                        return changed()
+                    marker_id, source_id, fmu_id, manifest_id = (item[:2] for item in files.identity[-4:])
+                    if (source, fmu) != (source_id, fmu_id):
+                        return changed()
+                    conflict |= any(item in others for item in (marker_id, manifest_id, document[2:4]))
 
         result = _classify(build_id, prefix, project, files, provenance, asset, conflict, references is None)
         if result.status is Status.PUBLISHED_UNREGISTERED:
             result = self._inspect_fmu(root / fmu_path, result)
 
-        if self._store.document_identity(root) != document:
-            return _changed(build_id, project, prefix)
-        after_revision = self._repository.load_with_revision(root)
-        if (self._store.document_identity(root) != document
-                or revision.document_sha256 != after_revision.document_sha256):
-            return _changed(build_id, project, prefix)
-        if (files != self._store.inspect(root, build_id)
-                or (references is not None and references != self._store.reference_identities(root, paths))
+        observation = _ModelicaBuildObservation(root, revision, document, files, result, paths, references)
+        return self.recheck(observation, read)
+
+    def recheck(
+        self, observation: _ModelicaBuildObservation, read: Callable[[Path], ProjectRevision],
+    ) -> _ModelicaBuildObservation:
+        """Close the observation again after consumer-side validation and encoding."""
+        root, document = observation.root, observation.document_identity
+        if not document or self._store.document_identity(root) != document:
+            return observation.invalidated()
+        after = read(root)
+        if (self._store.document_identity(root) != document or observation.revision != after
+                or observation.files != self._store.inspect(root, observation.inspection.build_id)
+                or (observation.identities is not None
+                    and observation.identities != self._store.reference_identities(root, observation.paths))
                 or self._store.document_identity(root) != document):
-            return _changed(build_id, project, prefix)
-        return result
+            return observation.invalidated()
+        return observation
 
     def _inspect_fmu(self, path: Path, result: ModelicaBuildInspection) -> ModelicaBuildInspection:
         try:

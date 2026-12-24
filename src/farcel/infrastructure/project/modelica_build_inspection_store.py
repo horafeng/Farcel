@@ -28,7 +28,7 @@ def _check_id(build_id: str) -> None:
         raise EngineError(ErrorCode.CONFIG_ERROR, "build_id 必须是 32 位小写十六进制。", {"field": "build_id"})
 
 
-def _reference_identity(root: Path, relative: str) -> tuple[int, int] | None:
+def _reference_identity(root: Path, relative: str) -> tuple[int, ...] | None:
     if project_relative_path_issue(relative) is not None:
         raise ValueError("无效的项目相对路径")
     parts = tuple(relative.split("/"))
@@ -43,7 +43,7 @@ def _reference_identity(root: Path, relative: str) -> tuple[int, int] | None:
         return None
     if not info.st_ino:
         raise ValueError("文件系统未提供文件标识")
-    return info.st_dev, info.st_ino
+    return (*_identity(info), info.st_nlink)
 
 
 class LocalModelicaBuildInspectionStore:
@@ -72,7 +72,7 @@ class LocalModelicaBuildInspectionStore:
 
     def reference_identities(
         self, project_root: Path, paths: tuple[str, ...]
-    ) -> tuple[tuple[int, int] | None, ...] | None:
+    ) -> tuple[tuple[int, ...] | None, ...] | None:
         try:
             _check_root(project_root)
             return tuple(_reference_identity(project_root, path) for path in paths)
