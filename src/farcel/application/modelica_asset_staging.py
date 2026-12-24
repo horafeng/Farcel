@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 import uuid
 
@@ -30,6 +31,13 @@ from farcel.contracts.project import ModelAsset
 from farcel.contracts.project_paths import is_lowercase_sha256
 
 
+@dataclass(frozen=True, slots=True)
+class _Publication:
+    staged_build: ModelicaStagedBuild
+    workspace: ModelicaStagingWorkspace
+    candidate: ModelicaBuildManifest
+
+
 class ModelicaAssetStagingService:
     """Stage a verified build package without changing a SimulationProject."""
 
@@ -46,6 +54,10 @@ class ModelicaAssetStagingService:
     def stage(self, request: ModelicaAssetStagingRequest) -> ModelicaStagedBuild:
         """Snapshot, compile, verify and publish one unregistered build package."""
 
+        return self.stage_for_registration(request).staged_build
+
+    def stage_for_registration(self, request: ModelicaAssetStagingRequest) -> _Publication:
+        """Keep publication evidence local to this call, outside the public staged DTO."""
         try:
             project_root = Path(request.project_root)
         except (TypeError, ValueError):
@@ -93,53 +105,42 @@ class ModelicaAssetStagingService:
                 fmu_type=compiled.fmu_type,
                 fmu_asset_id=model_asset.asset_id,
             )
-            require_valid_modelica_build_provenance(
-                provenance,
-                model_assets=(model_asset,),
-            )
-            published_fmu = self._asset_store.publish_verified_build(
-                workspace,
-                Path(compiled.fmu_path),
-                compiled.sha256,
-            )
-            check = self._asset_validator.check(workspace.project_root, model_asset)
-            if not _matches_published_asset(check.resolved_path, published_fmu) or not check.report.is_valid:
-                self._discard_published(workspace)
-                raise EngineError(
-                    ErrorCode.MODELICA_STAGING_ERROR,
-                    "已发布的 Modelica FMU 资产验证失败。",
-                    {
-                        "stage": "asset_validation",
-                        "issues": tuple(
-                            {
-                                "field": issue.field,
-                                "code": issue.code,
-                                "message": issue.message,
-                            }
-                            for issue in check.report.issues
-                        ),
-                    },
-                )
-            return ModelicaStagedBuild(model_asset, provenance)
+            candidate = build_manifest_candidate(provenance, model_asset)
         except EngineError:
             if workspace is not None:
                 self._discard_workspace_after_failure(workspace)
             raise
 
+        # Publication failures can indicate a replaced workspace. Do not recursively
+        # remove an uncertain directory or discard a package after rename.
+        published_fmu = self._asset_store.publish_verified_build(
+            workspace, Path(compiled.fmu_path), compiled.sha256, manifest=candidate,
+        )
+        publication = _Publication(ModelicaStagedBuild(model_asset, provenance), workspace, candidate)
+        try:
+            self.verify_publication(publication)
+            check = self._asset_validator.check(workspace.project_root, model_asset)
+            if not _matches_published_asset(check.resolved_path, published_fmu) or not check.report.is_valid:
+                raise EngineError(
+                    ErrorCode.MODELICA_STAGING_ERROR, "已发布的 Modelica FMU 资产验证失败。",
+                    {
+                        "stage": "asset_validation",
+                        "issues": tuple(
+                            {"field": issue.field, "code": issue.code, "message": issue.message}
+                            for issue in check.report.issues
+                        ),
+                    },
+                )
+        except EngineError as exc:
+            raise registration_failure(exc, provenance) from None
+        return publication
+
+    def verify_publication(self, publication: _Publication) -> None:
+        self._asset_store.verify_published_build(publication.workspace, publication.candidate)
+
     def _discard_workspace_after_failure(self, workspace: ModelicaStagingWorkspace) -> None:
         try:
             self._asset_store.discard_workspace(workspace)
-        except EngineError:
-            # The ownership marker leaves a future, explicit recovery target;
-            # never delete an unknown directory while reporting the original error.
-            pass
-
-    def _discard_published(self, workspace: ModelicaStagingWorkspace) -> None:
-        try:
-            self._asset_store.discard_published_build(
-                workspace.project_root,
-                workspace.build_id,
-            )
         except EngineError:
             pass
 
@@ -209,3 +210,26 @@ def _matches_published_asset(resolved_path: Path | None, published_fmu: Path) ->
         return resolved_path.samefile(published_fmu)
     except OSError:
         return False
+
+
+def registration_failure(
+    failure: EngineError,
+    provenance: ModelicaBuildProvenance,
+) -> EngineError:
+    details = dict(failure.details)
+    details.update(
+        {
+            "unregistered_build": {
+                "build_id": provenance.build_id,
+                "fmu_relative_path": (
+                    f"modelica-builds/build-{provenance.build_id}/model/model.fmu"
+                ),
+            },
+        }
+    )
+    details.setdefault("stage", "project_persistence")
+    return EngineError(
+        failure.code,
+        "Modelica 构建包已发布，但 project.json 登记未完成。",
+        details,
+    )

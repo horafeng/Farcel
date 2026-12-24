@@ -135,6 +135,14 @@ class ModelicaBuildManifestTests(unittest.TestCase):
         self.reject(b"[" * 8000 + b"]" * 8000)
         self.reject(b'{"key":' * 5000 + b"0" + b"}" * 5000)
 
+    def test_version_and_size_reasons_keep_config_error(self) -> None:
+        for data, reason in ((b'{"manifest_schema_version":"2.0"}', "unsupported_version"),
+                             (b"x" * 65537, "size_limit"), (b"{}", "invalid")):
+            with self.assertRaises(EngineError) as raised:
+                decode_manifest(data)
+            self.assertIs(raised.exception.code, ErrorCode.CONFIG_ERROR)
+            self.assertEqual(reason, raised.exception.details["reason"])
+
     def test_exact_byte_limit_including_lf(self) -> None:
         data = self.data.rjust(65536)
         self.assertEqual(self.manifest, decode_manifest(data))

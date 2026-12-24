@@ -16,7 +16,7 @@ from farcel.contracts.modelica_manifest import (
     ModelicaManifestFmi,
 )
 from farcel.contracts.modelica_provenance import ModelicaSourceSnapshot
-from farcel.infrastructure.project.modelica_build_inspection_store import (
+from farcel.infrastructure.project.project_filesystem import (
     _check_root, _identity, _safe_stat, _same_open_file,
 )
 
@@ -24,8 +24,10 @@ from farcel.infrastructure.project.modelica_build_inspection_store import (
 MAX_MANIFEST_BYTES = 64 * 1024
 
 
-def _invalid(message: str, field: str = "manifest") -> EngineError:
-    return EngineError(ErrorCode.CONFIG_ERROR, message, {"stage": "manifest_json", "field": field})
+def _invalid(message: str, field: str = "manifest", *, reason: str = "invalid") -> EngineError:
+    return EngineError(ErrorCode.CONFIG_ERROR, message, {
+        "stage": "manifest_json", "field": field, "reason": reason,
+    })
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -53,20 +55,25 @@ def encode_manifest(manifest: ModelicaBuildManifest) -> bytes:
         raise _invalid("构建清单类型无效。")
     data = (json.dumps(asdict(manifest), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     if len(data) > MAX_MANIFEST_BYTES:
-        raise _invalid("构建清单超过 64 KiB。")
+        raise _invalid("构建清单超过 64 KiB。", reason="size_limit")
     return data
 
 
 def decode_manifest(data: bytes) -> ModelicaBuildManifest:
-    if not isinstance(data, bytes) or len(data) > MAX_MANIFEST_BYTES:
-        raise _invalid("构建清单必须是不超过 64 KiB 的字节串。")
+    if not isinstance(data, bytes):
+        raise _invalid("构建清单必须是字节串。")
+    if len(data) > MAX_MANIFEST_BYTES:
+        raise _invalid("构建清单超过 64 KiB。", reason="size_limit")
     try:
         # Decode explicitly: json.loads(bytes) also accepts BOM and UTF-16/32.
         value = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object)
     except (ValueError, RecursionError):
         raise _invalid("构建清单的 UTF-8、JSON 格式或嵌套深度无效。") from None
-    if not isinstance(value, dict) or value.get("manifest_schema_version") != MANIFEST_SCHEMA_VERSION:
-        raise _invalid("构建清单版本缺失或不受支持。", "manifest.manifest_schema_version")
+    version = value.get("manifest_schema_version") if isinstance(value, dict) else None
+    if not isinstance(version, str) or not version.strip():
+        raise _invalid("构建清单版本缺失或格式错误。", "manifest.manifest_schema_version")
+    if version != MANIFEST_SCHEMA_VERSION:
+        raise _invalid("不支持该构建清单版本。", "manifest.manifest_schema_version", reason="unsupported_version")
     obj = _object(value, ModelicaBuildManifest, "manifest")
     for key, contract in (
         ("source", ModelicaSourceSnapshot), ("fmu", ModelicaManifestFile),
@@ -84,11 +91,16 @@ def _manifest_stat(path: Path) -> os.stat_result:
 
 
 def _read_manifest_bytes(path: Path, before: os.stat_result) -> bytes:
+    _check_root(path.parent)
+    if _identity(_manifest_stat(path)) != _identity(before):
+        raise ValueError("清单文件已被替换")
     with path.open("rb") as stream:
-        if not _same_open_file(os.fstat(stream.fileno()), before):
+        opened = os.fstat(stream.fileno())
+        if opened.st_nlink != 1 or not _same_open_file(opened, before):
             raise ValueError("清单文件已被替换")
         actual = stream.read(MAX_MANIFEST_BYTES + 1)
-        if not _same_open_file(os.fstat(stream.fileno()), before):
+        after = os.fstat(stream.fileno())
+        if after.st_nlink != 1 or not _same_open_file(after, before) or len(actual) != before.st_size:
             raise ValueError("读取期间清单已变化")
     if _identity(_manifest_stat(path)) != _identity(before):
         raise ValueError("清单身份已变化")

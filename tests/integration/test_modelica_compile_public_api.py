@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 from pathlib import Path
@@ -12,6 +13,8 @@ from farcel import create_backend
 from farcel.contracts import (
     EngineError,
     ErrorCode,
+    HistoricalHashStatus,
+    ModelicaBuildStatus,
     ModelicaCompileRequest,
     ModelicaCompileResult,
     ModelicaAssetStagingRequest,
@@ -173,6 +176,24 @@ class ModelicaCompilePublicApiRealIntegrationTests(unittest.TestCase):
             fmu = root / staged.model_asset.relative_path
             self.assertEqual(_sha256(source), staged.provenance.source_snapshot.sha256)
             self.assertEqual(_sha256(fmu), staged.model_asset.sha256)
+            package = fmu.parent.parent
+            self.assertEqual({".farcel-modelica-staging", "source", "model", "manifest.json"},
+                             {entry.name for entry in package.iterdir()})
+            provenance = staged.provenance
+            manifest = json.loads((package / "manifest.json").read_bytes())
+            self.assertEqual({
+                "manifest_schema_version": "1.0", "build_id": provenance.build_id,
+                "model_name": provenance.model_name,
+                "source": {"relative_path": provenance.source_snapshot.relative_path, "sha256": _sha256(source)},
+                "fmu": {"relative_path": staged.model_asset.relative_path, "sha256": _sha256(fmu)},
+                "compiler": {"name": provenance.compiler_name, "version": provenance.compiler_version},
+                "fmi": {"version": provenance.fmi_version, "interface_type": provenance.fmu_type},
+            }, manifest)
+            self.assertEqual({"name": "OpenModelica", "version": "1.26.3"}, manifest["compiler"])
+            inspection = backend.inspect_project_modelica_build(root, provenance.build_id)
+            self.assertIs(inspection.status, ModelicaBuildStatus.REGISTERED)
+            self.assertTrue(inspection.fmi2_cs)
+            self.assertTrue(inspection.current_platform_cs_executable)
             metadata = backend.load_fmu(fmu)
             config = SimulationConfig(
                 start_time=0.0,
@@ -194,6 +215,12 @@ class ModelicaCompilePublicApiRealIntegrationTests(unittest.TestCase):
             relocated = Path(directory) / "RelocatedProject"
             shutil.copytree(root, relocated)
             self.assertTrue(backend.validate_project(relocated, backend.open_project(relocated)).is_valid)
+            moved = backend.inspect_project_modelica_build(relocated, provenance.build_id)
+            self.assertIs(moved.status, ModelicaBuildStatus.REGISTERED)
+            self.assertIs(moved.source_hash_status, HistoricalHashStatus.MATCH)
+            self.assertIs(moved.fmu_hash_status, HistoricalHashStatus.MATCH)
+            self.assertEqual(provenance, moved.provenance)
+            self.assertEqual(staged.model_asset, moved.model_asset)
 
 
 def _sha256(path: Path) -> str:

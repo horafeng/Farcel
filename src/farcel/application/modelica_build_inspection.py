@@ -9,7 +9,7 @@ from farcel.application.modelica_provenance_validation import validate_modelica_
 from farcel.contracts.errors import EngineError, ErrorCode
 from farcel.contracts.modelica_inspection import HistoricalHashStatus as HashStatus
 from farcel.contracts.modelica_inspection import (
-    ModelicaBuildFiles, ModelicaBuildInspection, ModelicaBuildStatus as Status,
+    ManifestStatus, ModelicaBuildFiles, ModelicaBuildInspection, ModelicaBuildStatus as Status,
 )
 from farcel.contracts.modelica_provenance import ModelicaBuildProvenance
 from farcel.contracts.models import InterfaceType, ValidationIssue
@@ -38,7 +38,9 @@ class ModelicaBuildInspectionService:
             return _changed(build_id, project, prefix)
 
         files = self._store.inspect(root, build_id)
-        provenance, asset, conflict = _registration(project, build_id, source_path, fmu_path)
+        provenance, asset, conflict = _registration(
+            project, build_id, source_path, fmu_path, files.manifest is not None,
+        )
         other_paths = _other_paths(project, provenance, asset)
         conflict |= source_path in other_paths or fmu_path in other_paths
         paths = (source_path, fmu_path, *other_paths)
@@ -96,8 +98,16 @@ class ModelicaBuildInspectionService:
 
 def _registration(
     project: SimulationProject, build_id: str, source_path: str, fmu_path: str,
+    has_manifest: bool,
 ) -> tuple[ModelicaBuildProvenance | None, ModelAsset | None, bool]:
     builds = [p for p in project.modelica_build_provenance if p.build_id == build_id]
+    # A unique pair pointing at both fixed paths can expose a damaged Project ID.
+    # Never infer a registration from an asset alone.
+    if has_manifest and not builds:
+        builds = [p for p in project.modelica_build_provenance
+                  if p.source_snapshot.relative_path == source_path
+                  and any(a.asset_id == p.fmu_asset_id and a.relative_path == fmu_path
+                          for a in project.model_assets)]
     provenance = builds[0] if len(builds) == 1 else None
     linked = [a for a in project.model_assets if provenance and a.asset_id == provenance.fmu_asset_id]
     asset = linked[0] if len(linked) == 1 else None
@@ -105,8 +115,9 @@ def _registration(
     conflict = (
         len(builds) > 1
         or (provenance is not None and (
-            asset is None or asset.relative_path != fmu_path
-            or provenance.source_snapshot.relative_path != source_path
+            asset is None or (not has_manifest and (
+                asset.relative_path != fmu_path or provenance.source_snapshot.relative_path != source_path
+            ))
         ))
         or any(a.asset_id == reserved and a is not asset for a in project.model_assets)
         or any(p is not provenance and p.fmu_asset_id in (reserved, asset.asset_id if asset else None)
@@ -126,6 +137,27 @@ def _other_paths(project: SimulationProject, provenance: ModelicaBuildProvenance
     return tuple(dict.fromkeys(paths))
 
 
+def _manifest_differences(files: ModelicaBuildFiles, provenance: ModelicaBuildProvenance,
+                          asset: ModelAsset) -> list[ValidationIssue]:
+    manifest = files.manifest
+    if manifest is None:
+        return []
+    pairs = (
+        ("build_id", manifest.build_id, provenance.build_id),
+        ("model_name", manifest.model_name, provenance.model_name),
+        ("source.relative_path", manifest.source.relative_path, provenance.source_snapshot.relative_path),
+        ("source.sha256", manifest.source.sha256, provenance.source_snapshot.sha256),
+        ("fmu.relative_path", manifest.fmu.relative_path, asset.relative_path),
+        ("fmu.sha256", manifest.fmu.sha256, asset.sha256),
+        ("compiler.name", manifest.compiler.name, provenance.compiler_name),
+        ("compiler.version", manifest.compiler.version, provenance.compiler_version),
+        ("fmi.version", manifest.fmi.version, provenance.fmi_version),
+        ("fmi.interface_type", manifest.fmi.interface_type, provenance.fmu_type),
+    )
+    return [ValidationIssue(f"manifest.{field}", "MANIFEST_PROJECT_MISMATCH", "清单字段与 Project 登记不一致。")
+            for field, current, saved in pairs if current != saved]
+
+
 def _classify(
     build_id: str, prefix: str, project: SimulationProject, files: ModelicaBuildFiles,
     provenance: ModelicaBuildProvenance | None, asset: ModelAsset | None,
@@ -133,6 +165,11 @@ def _classify(
 ) -> ModelicaBuildInspection:
     issues = list(files.issues)
     status = files.state
+    if files.manifest_status is ManifestStatus.ABSENT:
+        issues.append(ValidationIssue("manifest", "MANIFEST_ABSENT_HISTORY_UNVERIFIED",
+                                      "当前构建包没有清单，无法判断其历史清单状态。"))
+    differences = _manifest_differences(files, provenance, asset) if provenance and asset else []
+    issues.extend(differences)
     source_expected = provenance.source_snapshot.sha256 if provenance else None
     fmu_expected = asset.sha256 if asset else None
     source_check = _compare(files.source_sha256, source_expected)
@@ -147,6 +184,8 @@ def _classify(
         if uncertain:
             status = Status.UNKNOWN
             issues.append(ValidationIssue("project", "UNSAFE_BUILD_REFERENCE", "无法安全确认构建引用的文件身份。"))
+        elif differences:
+            status = Status.CORRUPTED
         elif provenance and not validate_modelica_build_provenance(provenance, model_assets=project.model_assets).is_valid:
             status = Status.CORRUPTED
             issues.append(ValidationIssue("provenance", "INVALID_PROVENANCE", "构建来源记录不符合当前合同。"))
@@ -156,6 +195,9 @@ def _classify(
         elif HashStatus.MISMATCH in (source_check, fmu_check):
             status = Status.CORRUPTED
             issues.append(ValidationIssue("package", "HASH_MISMATCH", "构建文件与历史散列不一致。"))
+        elif not provenance and files.manifest_status is ManifestStatus.CONSISTENT:
+            issues.append(ValidationIssue("manifest", "MANIFEST_ORIGIN_UNVERIFIED",
+                                          "清单与当前文件一致，来源未经独立认证。"))
     if status in (Status.CONFLICTED, Status.UNKNOWN):
         source_check = fmu_check = HashStatus.NOT_CHECKED
     return ModelicaBuildInspection(

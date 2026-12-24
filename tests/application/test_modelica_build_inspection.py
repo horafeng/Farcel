@@ -9,7 +9,8 @@ from farcel.contracts import (
     ModelAsset, ModelicaBuildProvenance, ModelicaBuildStatus, ModelicaSourceSnapshot,
     ModelMetadata, ProjectRevision, SimulationProject,
 )
-from farcel.contracts.modelica_inspection import ModelicaBuildFiles
+from farcel.contracts.modelica_inspection import ManifestStatus, ModelicaBuildFiles
+from farcel.application.modelica_asset_staging import build_manifest_candidate
 
 
 ID = "a" * 32
@@ -140,3 +141,75 @@ class ModelicaBuildInspectionTests(unittest.TestCase):
         project = replace(self.project, model_assets=(self.asset, other))
         self.repo.load_with_revision.return_value = ProjectRevision(project, "d" * 64)
         self.assertIs(self.inspect().status, ModelicaBuildStatus.CONFLICTED)
+
+    def with_manifest(self):
+        candidate = build_manifest_candidate(self.provenance, self.asset)
+        self.files = replace(self.files, manifest=candidate, manifest_status=ManifestStatus.CONSISTENT,
+                             manifest_identity=(1, 2, 1), manifest_sha256="a" * 64)
+        self.store.inspect.return_value = self.files
+
+    def test_all_project_fields_must_match_manifest(self):
+        self.with_manifest()
+        p, a = self.provenance, self.asset
+        for field, provenance, asset in (
+            ("build_id", replace(p, build_id="e" * 32), a),
+            ("model_name", replace(p, model_name="Other"), a),
+            ("source.relative_path", replace(p, source_snapshot=replace(p.source_snapshot, relative_path="other.mo")), a),
+            ("source.sha256", replace(p, source_snapshot=replace(p.source_snapshot, sha256="d" * 64)), a),
+            ("fmu.relative_path", p, replace(a, relative_path="other.fmu")),
+            ("fmu.sha256", p, replace(a, sha256="a" * 64)),
+            ("compiler.name", replace(p, compiler_name="Other"), a),
+            ("compiler.version", replace(p, compiler_version="2"), a),
+            ("fmi.version", replace(p, fmi_version="3.0"), a),
+            ("fmi.interface_type", replace(p, fmu_type="me"), a),
+        ):
+            with self.subTest(field=field):
+                project = replace(self.project, model_assets=(asset,), modelica_build_provenance=(provenance,))
+                self.repo.load_with_revision.return_value = ProjectRevision(project, "d" * 64)
+                result = self.inspect()
+                self.assertIs(result.status, ModelicaBuildStatus.CORRUPTED)
+                self.assertIn(("manifest." + field, "MANIFEST_PROJECT_MISMATCH"),
+                              [(i.field, i.code) for i in result.issues])
+        self.importer.load.assert_not_called()
+        self.repo.save_if_unchanged.assert_not_called()
+
+    def test_manifest_observation_changes_clear_all_evidence(self):
+        self.with_manifest()
+        for change in (
+            {"manifest_identity": (1, 3, 1)}, {"manifest_identity": (1, 2, 2)},
+            {"manifest_sha256": "e" * 64}, {"manifest": replace(self.files.manifest, model_name="Other")},
+            {"manifest_status": ManifestStatus.ABSENT, "manifest": None},
+        ):
+            self.store.inspect.side_effect = (self.files, replace(self.files, **change))
+            result = self.inspect()
+            self.assertIs(result.status, ModelicaBuildStatus.CONFLICTED)
+            self.assertEqual(["INSPECTION_CHANGED"], [i.code for i in result.issues])
+            for value in (result.model_asset, result.provenance, result.metadata, result.fmi2_cs,
+                          result.current_platform_cs_executable, result.source_sha256, result.fmu_sha256,
+                          result.historical_source_sha256, result.historical_fmu_sha256):
+                self.assertIsNone(value)
+            self.assertIs(result.source_hash_status, HistoricalHashStatus.NOT_CHECKED)
+            self.assertIs(result.fmu_hash_status, HistoricalHashStatus.NOT_CHECKED)
+
+    def test_v1_dual_interface_and_non_executable_cs(self):
+        self.with_manifest()
+        self.importer.load.return_value = replace(
+            self.importer.load.return_value,
+            interface_types=(InterfaceType.CO_SIMULATION, InterfaceType.MODEL_EXCHANGE),
+        )
+        result = self.inspect()
+        self.assertIs(result.status, ModelicaBuildStatus.REGISTERED)
+        self.assertTrue(result.fmi2_cs)
+        self.assertFalse(result.current_platform_cs_executable)
+
+    def test_v1_me_only_wrong_version_unsupported_and_broken_fmus(self):
+        self.with_manifest()
+        metadata = self.importer.load.return_value
+        for model in (replace(metadata, fmi_version="3.0"),
+                      replace(metadata, interface_types=(InterfaceType.MODEL_EXCHANGE,))):
+            self.importer.load.return_value = model
+            self.assertIs(self.inspect().status, ModelicaBuildStatus.CORRUPTED)
+        for code, expected in ((ErrorCode.UNSUPPORTED_FMI, ModelicaBuildStatus.UNKNOWN),
+                               (ErrorCode.IMPORT_ERROR, ModelicaBuildStatus.CORRUPTED)):
+            self.importer.load.side_effect = EngineError(code, "failed")
+            self.assertIs(self.inspect().status, expected)

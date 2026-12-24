@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from enum import Enum
 
+from farcel.contracts.modelica_manifest import ModelicaBuildManifest
 from farcel.contracts.modelica_provenance import ModelicaBuildProvenance
 from farcel.contracts.models import ModelMetadata, ValidationIssue
 from farcel.contracts.project import ModelAsset
@@ -25,6 +26,17 @@ class HistoricalHashStatus(str, Enum):
     NOT_CHECKED = "not_checked"
 
 
+class ManifestStatus(str, Enum):
+    """Internal file observation. Consistency does not authenticate the origin."""
+
+    NOT_CHECKED = "not_checked"
+    ABSENT = "absent"
+    INVALID = "invalid"
+    UNSUPPORTED = "unsupported"
+    UNSAFE = "unsafe"
+    CONSISTENT = "consistent"
+
+
 @dataclass(frozen=True, slots=True)
 class ModelicaBuildFiles:
     """Filesystem observation, never an authorization to modify the package."""
@@ -36,6 +48,10 @@ class ModelicaBuildFiles:
     fmu_sha256: str | None = None
     issues: tuple[ValidationIssue, ...] = ()
     identity: tuple[tuple[int, ...], ...] = ()
+    manifest_status: ManifestStatus = ManifestStatus.NOT_CHECKED
+    manifest: ModelicaBuildManifest | None = None
+    manifest_sha256: str | None = None
+    manifest_identity: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

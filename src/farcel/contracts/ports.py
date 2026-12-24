@@ -99,9 +99,14 @@ class ModelicaAssetStore(Protocol):
         fmu_path: Path,
         fmu_sha256: str,
         *,
-        manifest: ModelicaBuildManifest | None = None,
+        manifest: ModelicaBuildManifest,
     ) -> Path:
         """Publish one verified package and return its project-root-contained FMU."""
+
+    def verify_published_build(
+        self, workspace: ModelicaStagingWorkspace, manifest: ModelicaBuildManifest,
+    ) -> None:
+        """Recheck the publication against this operation's file identities and candidate."""
 
     def discard_workspace(self, workspace: ModelicaStagingWorkspace) -> None:
         """Best-effort removal limited to the store-owned unpublished workspace."""

@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 import unittest
+from types import SimpleNamespace
 
 from farcel.application.project_modelica_service import ProjectModelicaService
 from farcel.contracts import (
@@ -46,11 +47,14 @@ class _StagingService:
         self.requests: list[ModelicaAssetStagingRequest] = []
         self.error: EngineError | None = None
 
-    def stage(self, request: ModelicaAssetStagingRequest) -> ModelicaStagedBuild:
+    def stage_for_registration(self, request: ModelicaAssetStagingRequest):
         self.requests.append(request)
         if self.error is not None:
             raise self.error
-        return self.result
+        return SimpleNamespace(staged_build=self.result)
+
+    def verify_publication(self, publication) -> None:
+        assert publication.staged_build == self.result
 
 
 class _Validator:
@@ -91,7 +95,9 @@ class ProjectModelicaServiceTests(unittest.TestCase):
         self.assertEqual(result.staged_build, _staged_build())
         self.assertEqual(1, len(self.repository.saved))
         self.assertEqual("b" * 64, self.repository.saved[0][2])
-        self.assertEqual([self.request], self.staging.requests)
+        expected_root = Path.cwd() / self.request.project_root
+        self.assertEqual([replace(self.request, project_root=expected_root)], self.staging.requests)
+        self.assertEqual(expected_root, self.repository.saved[0][0])
         self.assertEqual((_staged_build().provenance,), self.service.list_builds(result.project))
 
     def test_schema_1_0_and_stale_caller_are_rejected_before_staging(self) -> None:

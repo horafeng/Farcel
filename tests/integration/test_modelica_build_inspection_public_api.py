@@ -12,6 +12,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from farcel import create_backend
+from farcel.application.modelica_asset_staging import build_manifest_candidate
+from farcel.infrastructure.project.modelica_manifest import encode_manifest
 from farcel.contracts import (
     EngineError, ErrorCode, HistoricalHashStatus, ModelAsset, ModelicaBuildProvenance,
     GraphSimulationConfig, ModelicaBuildStatus, ModelicaSourceSnapshot, ModelNode,
@@ -57,7 +59,7 @@ class ModelicaBuildInspectionPublicTests(unittest.TestCase):
                 for obj, method in (
                     (repo, "save"), (repo, "save_if_unchanged"),
                     (self.backend._modelica_service._compiler, "compile"),
-                    (self.backend, "run_fmu"), (self.backend._session_factory, "create"),
+                    (self.backend, "load_fmu"), (self.backend, "run_fmu"), (self.backend._session_factory, "create"),
                 )
             ]
             for target in (
@@ -318,6 +320,86 @@ class ModelicaBuildInspectionPublicTests(unittest.TestCase):
         self.assertIs(result.status, ModelicaBuildStatus.CONFLICTED)
         self.assertIsNone(result.metadata)
 
+    def add_manifest(self):
+        path = self.package / "manifest.json"
+        path.write_bytes(encode_manifest(build_manifest_candidate(self.provenance, self.asset)))
+        return path
+
+    def test_v1_registered_is_read_only(self):
+        self.add_manifest()
+        with self.read_only():
+            result = self.backend.inspect_project_modelica_build(self.root, BUILD_ID)
+        self.assertIs(result.status, ModelicaBuildStatus.REGISTERED)
+        self.assertIs(result.source_hash_status, HistoricalHashStatus.MATCH)
+        self.assertIs(result.fmu_hash_status, HistoricalHashStatus.MATCH)
+        self.assertTrue(result.fmi2_cs)
+        self.assertNotIn("MANIFEST_ABSENT_HISTORY_UNVERIFIED", {i.code for i in result.issues})
+
+    def test_v1_project_disagreement_prevents_import(self):
+        path = self.add_manifest()
+        path.write_bytes(path.read_bytes().replace(b"OpenModelica", b"OtherCompiler"))
+        with self.read_only(), patch.object(self.backend._importer, "load") as load:
+            result = self.backend.inspect_project_modelica_build(self.root, BUILD_ID)
+        self.assertIs(result.status, ModelicaBuildStatus.CORRUPTED)
+        self.assertIn(("manifest.compiler.name", "MANIFEST_PROJECT_MISMATCH"),
+                      {(i.field, i.code) for i in result.issues})
+        load.assert_not_called()
+
+    def test_v1_invalid_fmu_with_consistent_hash_is_not_accepted(self):
+        fmu = self.root / self.asset.relative_path
+        fmu.write_bytes(b"not an FMU")
+        self.asset = replace(self.asset, sha256=digest(fmu))
+        self.add_manifest()
+        result = self.inspect_with_project(SimulationProject("p", "P", schema_version="1.1"))
+        self.assertIs(result.status, ModelicaBuildStatus.CORRUPTED)
+        self.assertIn("FMU_INSPECTION_FAILED", {i.code for i in result.issues})
+
+    def test_v1_unregistered_does_not_authenticate_origin(self):
+        self.add_manifest()
+        result = self.inspect_with_project(SimulationProject("p", "P", schema_version="1.1"))
+        self.assertIs(result.status, ModelicaBuildStatus.PUBLISHED_UNREGISTERED)
+        self.assertIsNone(result.historical_source_sha256)
+        self.assertIsNone(result.historical_fmu_sha256)
+        self.assertIs(result.source_hash_status, HistoricalHashStatus.NOT_VERIFIABLE)
+        self.assertIs(result.fmu_hash_status, HistoricalHashStatus.NOT_VERIFIABLE)
+        self.assertIn("MANIFEST_ORIGIN_UNVERIFIED", {i.code for i in result.issues})
+        self.assertTrue(result.fmi2_cs)
+
+    def test_manifest_changes_during_import_discard_metadata(self):
+        path = self.add_manifest()
+        load = self.backend._importer.load
+        for mode in ("identical", "whitespace", "remove", "link"):
+            with self.subTest(mode=mode):
+                self.add_manifest()
+                def change(fmu):
+                    metadata = load(fmu)
+                    if mode == "identical":
+                        other = self.root / "temporary"
+                        other.write_bytes(path.read_bytes())
+                        other.replace(path)
+                    elif mode == "whitespace":
+                        path.write_bytes(b" " + path.read_bytes())
+                    elif mode == "remove":
+                        path.unlink()
+                    else:
+                        os.link(path, self.root / "alias")
+                    return metadata
+                with patch.object(self.backend._importer, "load", change):
+                    result = self.backend.inspect_project_modelica_build(self.root, BUILD_ID)
+                self.assertIs(result.status, ModelicaBuildStatus.CONFLICTED)
+                self.assertEqual(["INSPECTION_CHANGED"], [issue.code for issue in result.issues])
+                self.assertIsNone(result.metadata)
+                self.assertIsNone(result.provenance)
+                self.assertIsNone(result.model_asset)
+                self.assertIs(result.fmu_hash_status, HistoricalHashStatus.NOT_CHECKED)
+
+    def test_corrupt_manifest_never_imported_or_rewritten(self):
+        self.add_manifest().write_bytes(b"{")
+        with self.read_only(), patch.object(self.backend._importer, "load") as load:
+            result = self.backend.inspect_project_modelica_build(self.root, BUILD_ID)
+        self.assertIs(result.status, ModelicaBuildStatus.CORRUPTED)
+        load.assert_not_called()
+
     def test_registered_real_fmu_and_success_are_read_only(self) -> None:
         before = self.snapshot()
         models = dict(self.backend._models)
@@ -333,6 +415,7 @@ class ModelicaBuildInspectionPublicTests(unittest.TestCase):
         self.assertTrue(result.fmi2_cs)
         self.assertIs(result.source_hash_status, HistoricalHashStatus.MATCH)
         self.assertIs(result.fmu_hash_status, HistoricalHashStatus.MATCH)
+        self.assertIn("MANIFEST_ABSENT_HISTORY_UNVERIFIED", {i.code for i in result.issues})
         self.assertEqual(1, importer.call_count)
         self.assertEqual(models, self.backend._models)
         self.assertEqual(before, self.snapshot())
@@ -346,6 +429,7 @@ class ModelicaBuildInspectionPublicTests(unittest.TestCase):
         self.assertIsNone(result.historical_source_sha256)
         self.assertIs(result.source_hash_status, HistoricalHashStatus.NOT_VERIFIABLE)
         self.assertIs(result.fmu_hash_status, HistoricalHashStatus.NOT_VERIFIABLE)
+        self.assertIn("MANIFEST_ABSENT_HISTORY_UNVERIFIED", {i.code for i in result.issues})
         self.assertEqual(before, self.snapshot())
 
     def test_corruption_and_missing_are_read_only(self) -> None:

@@ -35,20 +35,21 @@ class LocalModelicaAssetStoreTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._temporary_directory.cleanup()
 
+    def publish_candidate(self, workspace, fmu, digest):
+        manifest = ModelicaBuildManifest(
+            "1.0", _BUILD_ID, "Source", workspace.source_snapshot,
+            ModelicaManifestFile(workspace.fmu_relative_path, digest),
+            ModelicaManifestCompiler("TestCompiler", "1.0"), ModelicaManifestFmi("2.0", "cs"),
+        )
+        return self.store.publish_verified_build(workspace, fmu, digest, manifest=manifest)
+
     def test_snapshots_source_and_publishes_verified_fmu_as_one_build_directory(self) -> None:
         workspace = self.store.prepare_source_snapshot(self.root, self.source, _BUILD_ID)
         fmu = workspace.compiler_output_directory / "Source.fmu"
         fmu.write_bytes(b"verified-fmu")
-        (workspace.compiler_output_directory / "intermediate.c").write_text(
-            "temporary C source", encoding="utf-8"
-        )
-        (workspace.compiler_output_directory / "compile.log").write_text(
-            "temporary log", encoding="utf-8"
-        )
-        (workspace.compiler_output_directory / "temporary.bin").write_bytes(b"temporary")
         digest = _sha256(fmu)
 
-        published = self.store.publish_verified_build(workspace, fmu, digest)
+        published = self.publish_candidate(workspace, fmu, digest)
 
         self.assertEqual(
             f"modelica-builds/build-{_BUILD_ID}/source/model.mo",
@@ -64,7 +65,7 @@ class LocalModelicaAssetStoreTests(unittest.TestCase):
         self.assertTrue((final_directory / ".farcel-modelica-staging").is_file())
         self.assertFalse((final_directory / "compiler-output").exists())
         self.assertEqual(
-            {".farcel-modelica-staging", "source", "model"},
+            {".farcel-modelica-staging", "source", "model", "manifest.json"},
             {entry.name for entry in final_directory.iterdir()},
         )
         self.assertEqual({"model.mo"}, {entry.name for entry in saved_source.parent.iterdir()})
@@ -94,13 +95,13 @@ class LocalModelicaAssetStoreTests(unittest.TestCase):
         outside = Path(self._temporary_directory.name) / "outside.fmu"
         outside.write_bytes(b"outside")
         with self.assertRaises(EngineError) as outside_error:
-            self.store.publish_verified_build(workspace, outside, _sha256(outside))
+            self.publish_candidate(workspace, outside, _sha256(outside))
         self.assertEqual(ErrorCode.MODELICA_STAGING_ERROR, outside_error.exception.code)
 
         fmu = workspace.compiler_output_directory / "Source.fmu"
         fmu.write_bytes(b"inside")
         with self.assertRaises(EngineError) as digest_error:
-            self.store.publish_verified_build(workspace, fmu, "b" * 64)
+            self.publish_candidate(workspace, fmu, "b" * 64)
         self.assertEqual(ErrorCode.MODELICA_STAGING_ERROR, digest_error.exception.code)
 
     def test_existing_formal_build_directory_is_never_overwritten(self) -> None:
@@ -113,7 +114,7 @@ class LocalModelicaAssetStoreTests(unittest.TestCase):
         sentinel.write_text("keep", encoding="utf-8")
 
         with self.assertRaises(EngineError) as raised:
-            self.store.publish_verified_build(workspace, fmu, _sha256(fmu))
+            self.publish_candidate(workspace, fmu, _sha256(fmu))
 
         self.assertEqual(ErrorCode.MODELICA_OUTPUT_CONFLICT, raised.exception.code)
         self.assertEqual("keep", sentinel.read_text(encoding="utf-8"))
@@ -128,7 +129,7 @@ class LocalModelicaAssetStoreTests(unittest.TestCase):
             side_effect=OSError("simulated write failure"),
         ):
             with self.assertRaises(EngineError) as raised:
-                self.store.publish_verified_build(workspace, fmu, _sha256(fmu))
+                self.publish_candidate(workspace, fmu, _sha256(fmu))
 
         self.assertEqual(ErrorCode.MODELICA_STAGING_ERROR, raised.exception.code)
         self.assertFalse((self.root / "modelica-builds").exists())
@@ -143,19 +144,9 @@ class LocalModelicaAssetStoreTests(unittest.TestCase):
         other.mkdir(parents=True)
         sentinel = other / "keep.txt"
         sentinel.write_text("keep", encoding="utf-8")
-        original_rmtree = shutil.rmtree
-
-        def refuse_current_output(path: str | Path, *args: object, **kwargs: object) -> None:
-            if Path(path) == workspace.compiler_output_directory:
-                raise OSError("simulated cleanup failure")
-            original_rmtree(path, *args, **kwargs)
-
-        with patch(
-            "farcel.infrastructure.project.modelica_asset_store.shutil.rmtree",
-            side_effect=refuse_current_output,
-        ):
+        with patch.object(Path, "rmdir", side_effect=OSError("simulated cleanup failure")):
             with self.assertRaises(EngineError) as raised:
-                self.store.publish_verified_build(workspace, fmu, _sha256(fmu))
+                self.publish_candidate(workspace, fmu, _sha256(fmu))
 
         self.assertEqual(ErrorCode.MODELICA_STAGING_ERROR, raised.exception.code)
         self.assertFalse((self.root / "modelica-builds" / f"build-{_BUILD_ID}").exists())
@@ -199,7 +190,7 @@ class LocalModelicaAssetStoreTests(unittest.TestCase):
         fmu.write_bytes(b"new")
 
         with self.assertRaises(EngineError) as raised:
-            self.store.publish_verified_build(workspace, fmu, _sha256(fmu))
+            self.publish_candidate(workspace, fmu, _sha256(fmu))
 
         self.assertEqual(ErrorCode.MODELICA_STAGING_ERROR, raised.exception.code)
         self.assertEqual([], list(outside.iterdir()))
@@ -217,11 +208,10 @@ class LocalModelicaAssetStoreTests(unittest.TestCase):
         except OSError as error:
             self.skipTest(f"symlink creation is unavailable: {error}")
 
-        module = __import__(
-            "farcel.infrastructure.project.modelica_asset_store", fromlist=["_remove_compiler_output"]
-        )
+        fmu = outside / "Source.fmu"
+        fmu.write_bytes(b"new")
         with self.assertRaises(EngineError) as raised:
-            module._remove_compiler_output(workspace)
+            self.publish_candidate(workspace, workspace.compiler_output_directory / fmu.name, _sha256(fmu))
 
         self.assertEqual(ErrorCode.MODELICA_STAGING_ERROR, raised.exception.code)
         self.assertEqual("keep", sentinel.read_text(encoding="utf-8"))
@@ -284,21 +274,25 @@ class ManifestPublicationTests(unittest.TestCase):
         self.assertEqual(_sha256(self.target / "source/model.mo"), manifest.source.sha256)
         self.assertEqual(_sha256(published), manifest.fmu.sha256)
         self.assertEqual(_BUILD_ID, (self.target / ".farcel-modelica-staging").read_text())
-        # The C1 inspector must still reject the additional file.
         files = LocalModelicaBuildInspectionStore().inspect(self.root, _BUILD_ID)
-        self.assertIs(files.state, ModelicaBuildStatus.UNKNOWN)
+        self.assertIs(files.state, ModelicaBuildStatus.PUBLISHED_UNREGISTERED)
+        self.assertEqual(self.manifest, files.manifest)
 
-    def test_manifest_is_keyword_only_and_none_keeps_legacy_layout(self) -> None:
+    def test_manifest_is_required_keyword_only_and_none_cannot_publish(self) -> None:
         with self.assertRaises(TypeError):
             self.store.publish_verified_build(self.workspace, self.fmu, self.digest, self.manifest)
-        self.store.publish_verified_build(self.workspace, self.fmu, self.digest, manifest=None)
-        self.assertEqual({".farcel-modelica-staging", "source", "model"}, {p.name for p in self.target.iterdir()})
+        with self.assertRaises(TypeError):
+            self.store.publish_verified_build(self.workspace, self.fmu, self.digest)
+        with self.assertRaises(EngineError):
+            self.store.publish_verified_build(self.workspace, self.fmu, self.digest, manifest=None)
+        self.assertFalse(self.target.exists())
+        self.assertTrue(self.fmu.exists())
 
     def test_default_rejects_unexpected_manifest(self) -> None:
         path = self.directory / "manifest.json"
         path.write_bytes(b"keep")
         with self.assertRaises(EngineError):
-            self.store.publish_verified_build(self.workspace, self.fmu, self.digest)
+            self.publish()
         self.assertEqual(b"keep", path.read_bytes())
         self.assertFalse(self.target.exists())
 
@@ -365,13 +359,10 @@ class ManifestPublicationTests(unittest.TestCase):
         child = self.root / "child"
         child.mkdir()
         root = child / ".."
-        self.workspace = self.store.prepare_source_snapshot(root, self.root / "Example.mo", "d" * 32)
-        self.fmu = self.workspace.compiler_output_directory / "Example.fmu"
-        self.fmu.write_bytes(b"test-fmu")
-        self.manifest = replace(
-            self.manifest, build_id=self.workspace.build_id, source=self.workspace.source_snapshot,
-            fmu=replace(self.manifest.fmu, relative_path=self.workspace.fmu_relative_path),
-        )
+        with self.assertRaises(EngineError):
+            self.store.prepare_source_snapshot(root, self.root / "Example.mo", "d" * 32)
+        self.assertFalse((self.directory.parent / ("build-" + "d" * 32)).exists())
+        self.workspace = replace(self.workspace, original_root=root)
         with self.assertRaises(EngineError) as raised:
             self.publish()
         self.assertEqual("workspace_verify", raised.exception.details["stage"])
@@ -383,6 +374,7 @@ class ManifestPublicationTests(unittest.TestCase):
         self.directory.rename(original)
         shutil.copytree(original, self.directory)
         self.reject("workspace_verify")
+        self.store.discard_workspace(self.workspace)
         self.assertTrue(self.fmu.is_file())
         self.assertTrue((original / "compiler-output/Example.fmu").is_file())
 
@@ -398,6 +390,14 @@ class ManifestPublicationTests(unittest.TestCase):
         self.reject()
         self.assertEqual(b"user", sentinel.read_bytes())
         self.assertTrue(self.fmu.exists())
+
+    def test_compiler_side_files_block_publication_and_are_preserved(self) -> None:
+        extras = ("intermediate.c", "compile.log", "temporary.bin")
+        for name in extras:
+            (self.fmu.parent / name).write_bytes(b"temporary")
+        self.reject("fmu_verify")
+        for name in extras:
+            self.assertEqual(b"temporary", (self.fmu.parent / name).read_bytes())
 
     def test_extra_source_entry_blocks_publication(self) -> None:
         sentinel = self.directory / "source/keep"
@@ -472,7 +472,7 @@ class ManifestPublicationTests(unittest.TestCase):
         def invalid_read(path, mode="r", *args, **kwargs):
             stream = original(path, mode, *args, **kwargs)
             if path.name == "manifest.json" and mode == "rb":
-                stream.read = Mock(return_value=b"{")
+                stream.read = Mock(return_value=b"{" * os.fstat(stream.fileno()).st_size)
             return stream
 
         with patch.object(Path, "open", invalid_read):
