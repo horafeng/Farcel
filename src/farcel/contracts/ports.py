@@ -10,6 +10,11 @@ from farcel.contracts.modelica import (
     ModelicaCompileResult,
     ModelicaEnvironmentInfo,
 )
+from farcel.contracts.modelica_adoption import (
+    ModelicaAdoptionPreview,
+    ModelicaAdoptionRequest,
+    ModelicaAdoptionResult,
+)
 from farcel.contracts.modelica_manifest import ModelicaBuildManifest
 from farcel.contracts.modelica_provenance import (
     ModelicaAssetStagingRequest,
@@ -356,6 +361,14 @@ class SimulationEngine(Protocol):
     def inspect_project_modelica_build(
         self, project_root: str | Path, build_id: str
     ) -> ModelicaBuildInspection: ...
+
+    def preview_project_modelica_adoption(
+        self, project_root: str | Path, build_id: str
+    ) -> ModelicaAdoptionPreview: ...
+
+    def adopt_project_modelica_build(
+        self, request: ModelicaAdoptionRequest
+    ) -> ModelicaAdoptionResult: ...
 
     def load_fmu(self, path: str | Path) -> ModelMetadata: ...
 

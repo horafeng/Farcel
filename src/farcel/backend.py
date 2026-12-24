@@ -7,6 +7,7 @@ from farcel.application.node_runtime import (
 )
 from farcel.application.engine import FarcelEngine
 from farcel.application.modelica_service import ModelicaService
+from farcel.application.modelica_adoption import ModelicaAdoptionService
 from farcel.application.modelica_asset_staging import ModelicaAssetStagingService
 from farcel.application.project_modelica_service import ProjectModelicaService
 from farcel.application.modelica_build_inspection import ModelicaBuildInspectionService
@@ -37,6 +38,7 @@ def create_backend() -> FarcelEngine:
 
     importer = FmpyImporter()
     project_repository = LocalJsonProjectRepository()
+    inspection_store = LocalModelicaBuildInspectionStore()
     compiler = OpenModelicaCompiler()
     project_validator = ProjectValidator(importer)
     session_factory = FmpySessionFactory()
@@ -76,6 +78,9 @@ def create_backend() -> FarcelEngine:
             project_validator,
         ),
         modelica_build_inspection_service=ModelicaBuildInspectionService(
-            LocalModelicaBuildInspectionStore(), project_repository, importer
+            inspection_store, project_repository, importer
+        ),
+        modelica_adoption_service=ModelicaAdoptionService(
+            inspection_store, project_repository, importer, project_validator
         ),
     )

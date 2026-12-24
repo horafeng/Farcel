@@ -61,6 +61,14 @@ from farcel.contracts.modelica import (
     ModelicaEnvironmentInfo,
     ModelicaEnvironmentStatus,
 )
+from farcel.contracts.modelica_adoption import (
+    ModelicaAdoptionEligibility,
+    ModelicaAdoptionEvidence,
+    ModelicaAdoptionOutcome,
+    ModelicaAdoptionPreview,
+    ModelicaAdoptionRequest,
+    ModelicaAdoptionResult,
+)
 from farcel.contracts.modelica_provenance import (
     ModelicaAssetStagingRequest,
     ModelicaBuildProvenance,
@@ -70,7 +78,7 @@ from farcel.contracts.modelica_provenance import (
     ModelicaStagingWorkspace,
 )
 from farcel.contracts.modelica_inspection import (
-    HistoricalHashStatus, ModelicaBuildInspection, ModelicaBuildStatus,
+    HistoricalHashStatus, ManifestStatus, ModelicaBuildInspection, ModelicaBuildStatus,
 )
 from farcel.contracts.project import (
     LATEST_PROJECT_SCHEMA_VERSION,
@@ -145,7 +153,14 @@ __all__ = [
     "IntegratorStepResult",
     "InterfaceType",
     "InterfaceCapability",
+    "ManifestStatus",
     "ModelImporter",
+    "ModelicaAdoptionEligibility",
+    "ModelicaAdoptionEvidence",
+    "ModelicaAdoptionOutcome",
+    "ModelicaAdoptionPreview",
+    "ModelicaAdoptionRequest",
+    "ModelicaAdoptionResult",
     "ModelicaEnvironmentDetector",
     "ModelicaAssetStore",
     "ModelicaCompiler",
