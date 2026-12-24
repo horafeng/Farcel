@@ -10,6 +10,7 @@ from farcel.contracts.modelica import (
     ModelicaCompileResult,
     ModelicaEnvironmentInfo,
 )
+from farcel.contracts.modelica_manifest import ModelicaBuildManifest
 from farcel.contracts.modelica_provenance import (
     ModelicaAssetStagingRequest,
     ModelicaBuildProvenance,
@@ -97,6 +98,8 @@ class ModelicaAssetStore(Protocol):
         workspace: ModelicaStagingWorkspace,
         fmu_path: Path,
         fmu_sha256: str,
+        *,
+        manifest: ModelicaBuildManifest | None = None,
     ) -> Path:
         """Publish one verified package and return its project-root-contained FMU."""
 

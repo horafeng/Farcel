@@ -8,13 +8,20 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from farcel.application.modelica_asset_staging import ModelicaAssetStagingService
+from farcel import create_backend
+from farcel.application.modelica_asset_staging import (
+    ModelicaAssetStagingService, build_manifest_candidate,
+)
 from farcel.contracts import (
     EngineError,
     ErrorCode,
+    ModelAsset,
     ModelicaAssetStagingRequest,
+    ModelicaBuildProvenance,
     ModelicaCompileRequest,
     ModelicaCompileResult,
+    ModelicaSourceSnapshot,
+    SimulationProject,
 )
 from farcel.infrastructure.project import LocalModelicaAssetStore
 
@@ -60,6 +67,60 @@ class ModelicaAssetStagingServiceTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._temporary_directory.cleanup()
+
+    def test_candidate_uses_only_verified_provenance_and_asset_fields(self) -> None:
+        build_id = "1" * 32
+        prefix = f"modelica-builds/build-{build_id}"
+        asset = ModelAsset("legacy-id", "用户显示名", prefix + "/model/model.fmu", "a" * 64)
+        snapshot = ModelicaSourceSnapshot(prefix + "/source/model.mo", "b" * 64)
+        provenance = ModelicaBuildProvenance(
+            build_id, snapshot, "Plant.First", "TestCompiler", "v2.1+test", "2.0", "cs", asset.asset_id,
+        )
+        with patch.object(Path, "open", side_effect=AssertionError("unexpected I/O")):
+            manifest = build_manifest_candidate(provenance, asset)
+        self.assertEqual("1.0", manifest.manifest_schema_version)
+        self.assertEqual(build_id, manifest.build_id)
+        self.assertEqual(provenance.model_name, manifest.model_name)
+        self.assertIs(snapshot, manifest.source)
+        self.assertEqual(asset.relative_path, manifest.fmu.relative_path)
+        self.assertEqual(asset.sha256, manifest.fmu.sha256)
+        self.assertEqual(provenance.compiler_name, manifest.compiler.name)
+        self.assertEqual(provenance.compiler_version, manifest.compiler.version)
+        self.assertEqual(provenance.fmi_version, manifest.fmi.version)
+        self.assertEqual(provenance.fmu_type, manifest.fmi.interface_type)
+
+    def test_candidate_rejects_unlinked_or_inconsistent_objects(self) -> None:
+        staged = self._service(_Compiler()).stage(self._request())
+        asset, origin = staged.model_asset, staged.provenance
+        for provenance, candidate in (
+            (None, asset),
+            (origin, None),
+            (origin, replace(asset, asset_id="unknown")),
+            (origin, replace(asset, sha256="")),
+            (origin, replace(asset, relative_path="other/model.fmu")),
+            (replace(origin, compiler_version=""), asset),
+            (replace(origin, build_id="f" * 32), asset),
+        ):
+            with self.assertRaises(EngineError):
+                build_manifest_candidate(provenance, candidate)
+
+    def test_default_stage_never_invokes_manifest_factory(self) -> None:
+        with patch("farcel.application.modelica_asset_staging.build_manifest_candidate") as factory:
+            staged = self._service(_Compiler()).stage(self._request())
+        factory.assert_not_called()
+        package = (self.root / staged.model_asset.relative_path).parent.parent
+        self.assertEqual({".farcel-modelica-staging", "source", "model"}, {p.name for p in package.iterdir()})
+
+    def test_default_project_compilation_registers_three_entry_package(self) -> None:
+        backend = create_backend()
+        project = SimulationProject("project", "项目", schema_version="1.1")
+        backend.save_project(self.root, project)
+        with patch("farcel.infrastructure.openmodelica.compiler.OpenModelicaCompiler.compile", _Compiler().compile):
+            registered = backend.compile_project_modelica(project, self._request())
+        self.assertEqual(registered.project, backend.open_project(self.root))
+        package = (self.root / registered.staged_build.model_asset.relative_path).parent.parent
+        self.assertEqual({".farcel-modelica-staging", "source", "model"}, {p.name for p in package.iterdir()})
+        self.assertNotIn(b"manifest", self.project_json.read_bytes())
 
     def test_uses_saved_snapshot_for_compilation_and_returns_unregistered_assets(self) -> None:
         compiler = _Compiler()

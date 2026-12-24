@@ -12,6 +12,13 @@ from farcel.application.modelica_validation import require_valid_modelica_compil
 from farcel.application.project_assets import ProjectAssetValidator
 from farcel.contracts.errors import EngineError, ErrorCode
 from farcel.contracts.modelica import ModelicaCompileRequest, ModelicaCompileResult
+from farcel.contracts.modelica_manifest import (
+    MANIFEST_SCHEMA_VERSION,
+    ModelicaBuildManifest,
+    ModelicaManifestCompiler,
+    ModelicaManifestFile,
+    ModelicaManifestFmi,
+)
 from farcel.contracts.modelica_provenance import (
     ModelicaAssetStagingRequest,
     ModelicaBuildProvenance,
@@ -135,6 +142,27 @@ class ModelicaAssetStagingService:
             )
         except EngineError:
             pass
+
+
+def build_manifest_candidate(
+    provenance: ModelicaBuildProvenance, model_asset: ModelAsset,
+) -> ModelicaBuildManifest:
+    """Map one validated pair without reading files or invoking the compiler."""
+    if not isinstance(provenance, ModelicaBuildProvenance) or not isinstance(model_asset, ModelAsset):
+        raise EngineError(
+            ErrorCode.CONFIG_ERROR, "构建清单需要关联的来源记录与模型资产。",
+            {"stage": "manifest_validation", "field": "manifest"},
+        )
+    require_valid_modelica_build_provenance(provenance, model_assets=(model_asset,))
+    return ModelicaBuildManifest(
+        manifest_schema_version=MANIFEST_SCHEMA_VERSION,
+        build_id=provenance.build_id,
+        model_name=provenance.model_name,
+        source=provenance.source_snapshot,
+        fmu=ModelicaManifestFile(model_asset.relative_path, model_asset.sha256),
+        compiler=ModelicaManifestCompiler(provenance.compiler_name, provenance.compiler_version),
+        fmi=ModelicaManifestFmi(provenance.fmi_version, provenance.fmu_type),
+    )
 
 
 def _require_pre_staging_request(
