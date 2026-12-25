@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - phase-9-4-parameter-boundary
+      - phase-9-7c5-real-adoption-e2e
 
 permissions:
   contents: read
@@ -97,6 +98,7 @@ jobs:
             "test_real_snapshot_compile_stage_relocation_and_run",
             "test_installed_cli_env_compile_inspect_run_and_conflict",
             "test_installed_cli_migrates_compiles_lists_and_relocates",
+            "test_installed_cli_recovers_real_omc_unregistered_build",
             "test_same_fmu_parameter_overrides_change_response_without_recompilation",
             "test_initial_input_amplitude_is_independent_from_parameter_override",
             "test_unsupported_compile_options_are_config_errors_before_omc_startup",
@@ -111,11 +113,11 @@ jobs:
               throw "预期真实 OpenModelica 测试未实际通过: $testName"
             }
           }
-          if ($logText -notmatch "Ran 31 tests") { throw "真实测试总数不符合预期（应为 31）" }
+          if ($logText -notmatch "Ran 32 tests") { throw "真实测试总数不符合预期（应为 32）" }
           $okCount = ([regex]::Matches($logText, "\.\.\. ok")).Count
-          if ($okCount -ne 31) { throw "真实测试通过数不符合预期: $okCount" }
-          "EXPECTED_REAL_TESTS=16" | Add-Content -LiteralPath artifacts/modelica-omc-ci-environment.txt
-          "TOTAL_TESTS=31" | Add-Content -LiteralPath artifacts/modelica-omc-ci-environment.txt
+          if ($okCount -ne 32) { throw "真实测试通过数不符合预期: $okCount" }
+          "EXPECTED_REAL_TESTS=17" | Add-Content -LiteralPath artifacts/modelica-omc-ci-environment.txt
+          "TOTAL_TESTS=32" | Add-Content -LiteralPath artifacts/modelica-omc-ci-environment.txt
           "SKIPPED=0" | Add-Content -LiteralPath artifacts/modelica-omc-ci-environment.txt
       - name: 上传 OpenModelica 诊断日志
         if: always()
