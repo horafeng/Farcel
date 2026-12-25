@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from collections.abc import Sequence
 from dataclasses import asdict
@@ -9,6 +10,13 @@ from enum import Enum
 from pathlib import Path
 
 from farcel import create_backend
+from farcel.contracts import (
+    ModelicaAdoptionEligibility,
+    ModelicaAdoptionEvidence,
+    ModelicaAdoptionPreview,
+    ModelicaAdoptionRequest,
+    ModelicaAdoptionResult,
+)
 from farcel.contracts.errors import EngineError, ErrorCode
 from farcel.contracts.modelica import (
     ModelicaCompileRequest,
@@ -153,7 +161,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     modelica_compile_parser.add_argument("--json", action="store_true", help="输出 JSON")
     modelica_project_parser = modelica_subparsers.add_parser(
-        "project", help="迁移、编译登记或查询 Modelica Project 构建记录"
+        "project", help="迁移项目、编译登记、查询或采纳 Modelica 构建包"
     )
     modelica_project_subparsers = modelica_project_parser.add_subparsers(
         dest="modelica_project_command"
@@ -179,6 +187,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_project_root_argument(modelica_project_list_parser)
     modelica_project_list_parser.add_argument("--json", action="store_true", help="输出 JSON")
+    preview = modelica_project_subparsers.add_parser(
+        "preview-adoption", help="只读检查构建包的采纳资格和来源声明"
+    )
+    _add_project_root_argument(preview)
+    preview.add_argument("--build-id", required=True, help="待检查的构建 ID")
+    preview.add_argument("--json", action="store_true", help="输出包含采纳证据的 JSON")
+    adopt = modelica_project_subparsers.add_parser(
+        "adopt", allow_abbrev=False, help="明确确认并登记预览过的构建包",
+        description="从标准输入读取 preview-adoption --json 的输出。请先核对项目、构建和来源风险。",
+    )
+    _add_project_root_argument(adopt)
+    adopt.add_argument("--confirm-adopt", required=True, action="store_true", help="确认将此构建包登记到项目")
+    adopt.add_argument("--json", action="store_true", help="输出 JSON")
     return parser
 
 
@@ -204,6 +225,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return _modelica_project_compile(args)
             if args.modelica_project_command == "list":
                 return _modelica_project_list(args)
+            if args.modelica_project_command == "preview-adoption":
+                return _modelica_project_preview_adoption(args)
+            if args.modelica_project_command == "adopt":
+                return _modelica_project_adopt(args)
     if args.command == "inspect":
         try:
             metadata = create_backend().load_fmu(args.fmu)
@@ -399,6 +424,135 @@ def _modelica_project_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_adoption_json(payload: dict[str, object]) -> None:
+    # FMI metadata can include unbounded limits. JSON has no numeric infinity.
+    def json_value(value: object) -> object:
+        if isinstance(value, float) and not math.isfinite(value):
+            return str(value)
+        if isinstance(value, dict):
+            return {key: json_value(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [json_value(item) for item in value]
+        return value
+
+    # ASCII escapes keep the JSON pipe lossless across Windows console code pages.
+    print(json.dumps(json_value(payload), allow_nan=False, default=_json_default))
+
+
+def _modelica_project_preview_adoption(args: argparse.Namespace) -> int:
+    try:
+        preview = create_backend().preview_project_modelica_adoption(args.project_root, args.build_id)
+    except EngineError as exc:
+        return _print_modelica_error(exc, as_json=args.json)
+    if args.json:
+        payload = asdict(preview)
+        payload.update(
+            success=True, build_id=preview.inspection.build_id,
+            eligibility=preview.eligibility.name, manifest_status=preview.manifest_status.name,
+        )
+        payload["inspection"]["status"] = preview.inspection.status.name
+        _print_adoption_json(payload)
+    else:
+        print(f"项目目录: {args.project_root}")
+        print(f"项目名称: {preview.project_name}")
+        print(f"项目 ID: {preview.project_id}")
+        print(f"采纳资格: {preview.eligibility.name}")
+        print(f"清单状态: {preview.manifest_status.name}")
+        _print_adoption_build(preview)
+    return 0
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("JSON 字段重复")
+    return result
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError("JSON 包含非法数值")
+
+
+def _read_adoption_evidence() -> ModelicaAdoptionEvidence:
+    try:
+        preview = json.load(sys.stdin, object_pairs_hook=_unique_json_object, parse_constant=_reject_json_constant)
+        evidence = ModelicaAdoptionEvidence(**preview["evidence"])
+        eligible = ModelicaAdoptionEligibility.ELIGIBLE.name
+        if (preview.get("success", True) is not True
+                or preview.get("eligibility", eligible) != eligible
+                or preview.get("project_id", evidence.project_id) != evidence.project_id
+                or preview.get("build_id", evidence.build_id) != evidence.build_id):
+            raise ValueError("预览与采纳证据不一致")
+        return evidence
+    except (KeyError, TypeError, ValueError, OSError, RecursionError):
+        message = "请通过标准输入提供包含完整有效 evidence 的 preview-adoption --json 输出。"
+        raise EngineError(ErrorCode.CONFIG_ERROR, message, {
+            "stage": "request", "write_state": "NOT_WRITTEN",
+            "issues": ({"field": "evidence", "code": "INVALID_ADOPTION_EVIDENCE", "message": message},),
+        }) from None
+
+
+def _modelica_project_adopt(args: argparse.Namespace) -> int:
+    try:
+        request = ModelicaAdoptionRequest(
+            project_root=args.project_root, evidence=_read_adoption_evidence(), confirmed=args.confirm_adopt,
+        )
+        result = create_backend().adopt_project_modelica_build(request)
+    except EngineError as exc:
+        return _print_modelica_error(exc, as_json=args.json)
+    if args.json:
+        inspection = asdict(result.inspection)
+        inspection["status"] = result.inspection.status.name
+        payload = {
+            "success": True,
+            "outcome": result.outcome.name,
+            "project_id": result.project.project_id,
+            "build_id": result.inspection.build_id,
+            "document_sha256": result.document_sha256,
+            "inspection": inspection,
+            "model_asset": inspection["model_asset"],
+            "provenance": inspection["provenance"],
+            "issues": [asdict(issue) for issue in result.issues],
+        }
+        _print_adoption_json(payload)
+    else:
+        print(f"采纳结果: {result.outcome.name}")
+        print(f"项目 ID: {result.project.project_id}")
+        print(f"项目文档 SHA-256: {result.document_sha256}")
+        _print_adoption_build(result)
+    return 0
+
+
+def _print_adoption_build(report: ModelicaAdoptionPreview | ModelicaAdoptionResult) -> None:
+    inspection = report.inspection
+    asset, provenance = inspection.model_asset, inspection.provenance
+    asset_label = "资产 ID"
+    if isinstance(report, ModelicaAdoptionPreview) and report.candidate_asset is not None:
+        asset, provenance = report.candidate_asset, report.candidate_provenance
+        asset_label = "候选资产 ID"
+    print(f"构建 ID: {inspection.build_id}")
+    print(f"检查状态: {inspection.status.name}")
+    if asset:
+        print(f"{asset_label}: {asset.asset_id}")
+        print(f"FMU 路径: {asset.relative_path}")
+        print(f"FMU SHA-256: {asset.sha256}")
+    if provenance:
+        print(f"模型名称: {provenance.model_name}")
+        print(f"编译器声明: {provenance.compiler_name} {provenance.compiler_version}")
+        print(f"源快照: {provenance.source_snapshot.relative_path}")
+        print(f"源 SHA-256: {provenance.source_snapshot.sha256}")
+    metadata = inspection.metadata
+    if metadata:
+        print(f"FMU 模型名称: {metadata.model_name}")
+        if not asset:
+            print(f"FMU 路径: {metadata.source_path}")
+        print(f"FMI 版本: {metadata.fmi_version}")
+        print(f"接口类型: {', '.join(item.value for item in metadata.interface_types)}")
+    for issue in report.issues:
+        label = "风险提示" if issue.code == "MANIFEST_ORIGIN_UNVERIFIED" else "诊断"
+        print(f"{label} [{issue.code}] {issue.field}: {issue.message}")
+
+
 def _project_migration_payload(
     project_root: str | Path,
     result: ProjectSchemaMigrationResult,
@@ -494,6 +648,8 @@ def _print_modelica_error(error: EngineError, *, as_json: bool) -> int:
         )
     else:
         _print_engine_error(error)
+        if "write_state" in error.details:
+            print(f"阶段: {error.details.get('stage')}，写入状态: {error.details['write_state']}", file=sys.stderr)
     return 1
 
 
