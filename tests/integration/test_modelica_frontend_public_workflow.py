@@ -7,6 +7,7 @@ import PySide6, FMPy implementation modules, or require OpenModelica.
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
@@ -17,8 +18,13 @@ from farcel.contracts import (
     EngineError,
     ErrorCode,
     InputUpdate,
+    ManifestStatus,
     ModelAsset,
+    ModelicaAdoptionEligibility,
+    ModelicaAdoptionOutcome,
+    ModelicaAdoptionRequest,
     ModelicaBuildProvenance,
+    ModelicaBuildStatus,
     ModelicaCompileRequest,
     ModelicaEnvironmentStatus,
     ModelicaSourceSnapshot,
@@ -192,6 +198,74 @@ class ModelicaFrontendPublicWorkflowTests(unittest.TestCase):
             self.assertEqual(before, (root / "project.json").read_bytes())
             self.assertEqual(opened, backend.open_project(root))
 
+    def test_frontend_can_preview_confirm_adopt_and_reopen_modelica_build(self) -> None:
+        backend = create_backend()
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = SimulationProject("frontend", "采纳测试", schema_version="1.1")
+            backend.save_project(root, project)
+            build_id = "b" * 32
+            _publish_synthetic_package(root, build_id)
+            document = root / "project.json"
+            original = document.read_bytes()
+
+            inspection = backend.inspect_project_modelica_build(root, build_id)
+            self.assertIs(inspection.status, ModelicaBuildStatus.PUBLISHED_UNREGISTERED)
+            preview = backend.preview_project_modelica_adoption(root, build_id)
+            self.assertIs(preview.inspection.status, ModelicaBuildStatus.PUBLISHED_UNREGISTERED)
+            self.assertIs(preview.manifest_status, ManifestStatus.CONSISTENT)
+            self.assertIs(preview.eligibility, ModelicaAdoptionEligibility.ELIGIBLE)
+            self.assertIn("MANIFEST_ORIGIN_UNVERIFIED", {issue.code for issue in preview.issues})
+            self.assertIsNotNone(preview.evidence)
+            self.assertEqual(original, document.read_bytes())
+            self.assertEqual(project, backend.open_project(root))
+
+            with self.assertRaises(EngineError) as unconfirmed:
+                backend.adopt_project_modelica_build(
+                    ModelicaAdoptionRequest(root, preview.evidence, confirmed=False)
+                )
+            error = unconfirmed.exception
+            self.assertIs(error.code, ErrorCode.CONFIG_ERROR)
+            self.assertEqual("NOT_WRITTEN", error.details["write_state"])
+            self.assertIn(
+                "ADOPTION_CONFIRMATION_REQUIRED", {issue["code"] for issue in error.details["issues"]}
+            )
+            self.assertEqual(original, document.read_bytes())
+            self.assertEqual(project, backend.open_project(root))
+
+            # The user explicitly confirms the displayed preview.
+            request = ModelicaAdoptionRequest(
+                project_root=root, evidence=preview.evidence, confirmed=True
+            )
+            result = backend.adopt_project_modelica_build(request)
+            self.assertIs(result.outcome, ModelicaAdoptionOutcome.ADOPTED)
+            project = result.project
+            self.assertEqual((preview.candidate_asset,), project.model_assets)
+            self.assertEqual((preview.candidate_provenance,), project.modelica_build_provenance)
+            registered = document.read_bytes()
+
+            reopened_backend = create_backend()
+            reopened = reopened_backend.open_project(root)
+            self.assertEqual(project, reopened)
+            self.assertTrue(reopened_backend.validate_project(root, reopened).is_valid)
+            inspection = reopened_backend.inspect_project_modelica_build(root, build_id)
+            self.assertIs(inspection.status, ModelicaBuildStatus.REGISTERED)
+            after = reopened_backend.preview_project_modelica_adoption(root, build_id)
+            self.assertIs(after.eligibility, ModelicaAdoptionEligibility.ALREADY_REGISTERED)
+            self.assertIsNone(after.evidence)
+
+            # Replay the original confirmation to verify idempotence across sessions.
+            replay = reopened_backend.adopt_project_modelica_build(request)
+            self.assertIs(replay.outcome, ModelicaAdoptionOutcome.ALREADY_REGISTERED)
+            self.assertEqual(project, replay.project)
+            self.assertEqual(registered, document.read_bytes())
+            final = reopened_backend.open_project(root)
+            self.assertEqual(1, len(final.model_assets))
+            builds = reopened_backend.list_project_modelica_builds(final)
+            self.assertEqual(1, len(builds))
+            self.assertEqual(build_id, builds[0].build_id)
+            self.assertEqual(final.model_assets[0].asset_id, builds[0].fmu_asset_id)
+
     def test_gui_can_rely_on_stable_public_error_payloads(self) -> None:
         """Public calls expose codes, messages and structured details, not tracebacks."""
 
@@ -220,6 +294,28 @@ class ModelicaFrontendPublicWorkflowTests(unittest.TestCase):
                 self.assertIs(captured.code, expected)
                 self.assertTrue(captured.message)
                 self.assertIsInstance(captured.details, dict)
+
+
+def _publish_synthetic_package(root: Path, build_id: str) -> None:
+    """Pair a sample FMU with synthetic declarations. No OMC compilation occurs."""
+    package = root / "modelica-builds" / f"build-{build_id}"
+    source = package / "source" / "model.mo"
+    fmu = package / "model" / "model.fmu"
+    source.parent.mkdir(parents=True)
+    fmu.parent.mkdir()
+    (package / ".farcel-modelica-staging").write_bytes(build_id.encode("ascii"))
+    source.write_text("model Example end Example;", encoding="utf-8")
+    shutil.copyfile(VAN_DER_POL, fmu)
+    manifest = {
+        "manifest_schema_version": "1.0",
+        "build_id": build_id,
+        "model_name": "Example",
+        "source": {"relative_path": source.relative_to(root).as_posix(), "sha256": _sha256(source)},
+        "fmu": {"relative_path": fmu.relative_to(root).as_posix(), "sha256": _sha256(fmu)},
+        "compiler": {"name": "TestFixture", "version": "1.0"},
+        "fmi": {"version": "2.0", "interface_type": "cs"},
+    }
+    (package / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
 
 def _copy_van_der_pol_asset(root: Path) -> ModelAsset:
