@@ -71,6 +71,51 @@ class LocalModelicaAssetStoreTests(unittest.TestCase):
         self.assertEqual({"model.mo"}, {entry.name for entry in saved_source.parent.iterdir()})
         self.assertEqual({"model.fmu"}, {entry.name for entry in published.parent.iterdir()})
 
+    @unittest.skipUnless(os.name == "nt", "Windows 8.3 path aliases only")
+    def test_short_path_project_root_is_accepted_and_verified(self) -> None:
+        import ctypes
+
+        def windows_path(api, path: Path) -> Path:
+            buffer = ctypes.create_unicode_buffer(32768)
+            size = api(str(path), buffer, len(buffer))
+            if not size:
+                raise ctypes.WinError()
+            self.assertLess(size, len(buffer))
+            return Path(buffer.value)
+
+        project = self.root / "Modelica project with spaces"
+        project.mkdir()
+        kernel32 = ctypes.windll.kernel32
+        long_root = windows_path(kernel32.GetLongPathNameW, project)
+        short_root = windows_path(kernel32.GetShortPathNameW, long_root)
+        if short_root == long_root:
+            self.skipTest("The filesystem returned no distinct 8.3 alias for the project")
+        self.assertTrue(os.path.samefile(short_root, long_root))
+        self.assertNotEqual(short_root, long_root)
+
+        workspace = self.store.prepare_source_snapshot(short_root, self.source, _BUILD_ID)
+        self.assertEqual(short_root, workspace.original_root)
+        self.assertEqual(long_root, workspace.project_root)
+        self.store.verify_source_snapshot(workspace)
+        fmu = workspace.compiler_output_directory / "Source.fmu"
+        fmu.write_bytes(b"synthetic-fmu")
+        published = self.publish_candidate(workspace, fmu, _sha256(fmu))
+
+        package = long_root / "modelica-builds" / f"build-{_BUILD_ID}"
+        self.assertEqual(package / "model/model.fmu", published)
+        self.assertEqual(
+            {".farcel-modelica-staging", "manifest.json", "source", "model"},
+            {entry.name for entry in package.iterdir()},
+        )
+        self.assertEqual(_BUILD_ID, (package / ".farcel-modelica-staging").read_text())
+        self.assertEqual(self.source.read_bytes(), (package / "source/model.mo").read_bytes())
+        self.assertEqual(b"synthetic-fmu", published.read_bytes())
+        manifest = decode_manifest((package / "manifest.json").read_bytes())
+        self.assertEqual(_BUILD_ID, manifest.build_id)
+        self.assertEqual(_sha256(self.source), manifest.source.sha256)
+        self.assertEqual(_sha256(published), manifest.fmu.sha256)
+        self.store.verify_published_build(workspace, manifest)
+
     def test_source_change_during_copy_is_rejected_and_owned_workspace_is_cleaned(self) -> None:
         original_copy = __import__(
             "farcel.infrastructure.project.modelica_asset_store", fromlist=["_copy_file_exclusive"]
@@ -228,7 +273,8 @@ class ManifestPublicationTests(unittest.TestCase):
         self.store = LocalModelicaAssetStore()
         self.workspace = self.store.prepare_source_snapshot(self.root, source, _BUILD_ID)
         self.directory = self.workspace.workspace_path
-        self.target = self.root / "modelica-builds" / self.directory.name
+        # The publication target uses the resolved root even when TEMP is an 8.3 path.
+        self.target = self.root.resolve(strict=True) / "modelica-builds" / self.directory.name
         self.fmu = self.workspace.compiler_output_directory / "Example.fmu"
         self.fmu.write_bytes(b"test-fmu")
         self.digest = _sha256(self.fmu)
@@ -354,6 +400,19 @@ class ManifestPublicationTests(unittest.TestCase):
             self.workspace = changed
             error = self.reject("manifest_validation")
             self.assertEqual("manifest." + field, error.details["field"])
+
+    def test_different_original_root_identity_is_rejected(self) -> None:
+        other = self.root.parent / "OtherProject"
+        other.mkdir()
+        self.assertFalse(os.path.samefile(self.root, other))
+        self.workspace = replace(self.workspace, original_root=other)
+        with self.assertRaises(EngineError) as raised:
+            self.store.verify_source_snapshot(self.workspace)
+        self.assertIs(raised.exception.code, ErrorCode.MODELICA_STAGING_ERROR)
+        self.assertEqual("snapshot_verify", raised.exception.details["stage"])
+        self.reject("workspace_verify")
+        self.store.discard_workspace(self.workspace)
+        self.assertTrue(self.fmu.is_file())
 
     def test_original_parent_component_not_hidden_by_resolve(self) -> None:
         child = self.root / "child"
@@ -528,6 +587,8 @@ class ManifestPublicationTests(unittest.TestCase):
         alias = self.root / "alias"
         self.mutate_after_write(lambda d: os.link(d / "manifest.json", alias))
         self.assertTrue(alias.exists())
+        self.assertTrue(alias.samefile(self.directory / "manifest.json"))
+        self.assertEqual(2, alias.stat().st_nlink)
 
     def test_identical_manifest_replacement_rejected(self) -> None:
         def replace_manifest(directory):

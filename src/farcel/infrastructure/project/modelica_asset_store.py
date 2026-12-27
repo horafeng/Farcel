@@ -213,7 +213,8 @@ def _check_manifest_workspace(workspace: _LocalWorkspace) -> None:
     directory = root / _STAGING_DIRECTORY / _build_directory_name(workspace.build_id)
     _check_root(workspace.original_root)
     _check_root(root)
-    if (workspace.original_root != root
+    # Windows may expand an 8.3 alias when resolving the project root.
+    if (_directory_id(workspace.original_root) != workspace.identities[0]
             or str(workspace.workspace_path) != str(directory)
             or str(workspace.source_path) != str(directory / _SOURCE_RELATIVE_NAME)
             or str(workspace.compiler_output_directory) != str(directory / "compiler-output")
