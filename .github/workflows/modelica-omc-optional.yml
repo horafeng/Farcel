@@ -6,6 +6,7 @@ on:
     branches:
       - phase-9-4-parameter-boundary
       - phase-9-7c5-real-adoption-e2e
+      - phase-9-7c6-frontend-handoff
 
 permissions:
   contents: read
