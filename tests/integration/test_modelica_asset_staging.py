@@ -17,6 +17,7 @@ from farcel.application.project_assets import ProjectAssetValidator
 from farcel.application.project_validation import ProjectValidator
 from farcel.contracts import (
     ModelicaAssetStagingRequest,
+    ModelicaBuildStatus,
     SimulationConfig,
     SimulationProject,
     SimulationState,
@@ -70,7 +71,7 @@ class ModelicaAssetStagingIntegrationTests(unittest.TestCase):
             build_directory = fmu_path.parent.parent
             self.assertEqual(json_after_migration, project_json.read_bytes())
             self.assertEqual(
-                {".farcel-modelica-staging", "source", "model"},
+                {".farcel-modelica-staging", "source", "model", "manifest.json"},
                 {entry.name for entry in build_directory.iterdir()},
             )
             self.assertFalse((build_directory / "compiler-output").exists())
@@ -80,6 +81,10 @@ class ModelicaAssetStagingIntegrationTests(unittest.TestCase):
             self.assertEqual(staged.model_asset.asset_id, staged.provenance.fmu_asset_id)
             self.assertEqual("OpenModelica", staged.provenance.compiler_name)
             self.assertEqual("1.26.3", staged.provenance.compiler_version)
+            inspection = create_backend().inspect_project_modelica_build(root, staged.provenance.build_id)
+            self.assertIs(inspection.status, ModelicaBuildStatus.PUBLISHED_UNREGISTERED)
+            self.assertIn("MANIFEST_ORIGIN_UNVERIFIED", {i.code for i in inspection.issues})
+            self.assertEqual(json_after_migration, project_json.read_bytes())
 
             persisted = SimulationProject(
                 project_id=migration.project.project_id,

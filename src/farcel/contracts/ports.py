@@ -10,12 +10,19 @@ from farcel.contracts.modelica import (
     ModelicaCompileResult,
     ModelicaEnvironmentInfo,
 )
+from farcel.contracts.modelica_adoption import (
+    ModelicaAdoptionPreview,
+    ModelicaAdoptionRequest,
+    ModelicaAdoptionResult,
+)
+from farcel.contracts.modelica_manifest import ModelicaBuildManifest
 from farcel.contracts.modelica_provenance import (
     ModelicaAssetStagingRequest,
     ModelicaBuildProvenance,
     ModelicaStagingWorkspace,
     ProjectModelicaCompilation,
 )
+from farcel.contracts.modelica_inspection import ModelicaBuildFiles, ModelicaBuildInspection
 from farcel.contracts.graph import (
     GraphSimulationConfig,
     GraphSimulationResult,
@@ -96,14 +103,35 @@ class ModelicaAssetStore(Protocol):
         workspace: ModelicaStagingWorkspace,
         fmu_path: Path,
         fmu_sha256: str,
+        *,
+        manifest: ModelicaBuildManifest,
     ) -> Path:
         """Publish one verified package and return its project-root-contained FMU."""
+
+    def verify_published_build(
+        self, workspace: ModelicaStagingWorkspace, manifest: ModelicaBuildManifest,
+    ) -> None:
+        """Recheck the publication against this operation's file identities and candidate."""
 
     def discard_workspace(self, workspace: ModelicaStagingWorkspace) -> None:
         """Best-effort removal limited to the store-owned unpublished workspace."""
 
     def discard_published_build(self, project_root: Path, build_id: str) -> None:
         """Remove only a marker-owned build after later validation fails."""
+
+
+class ModelicaBuildInspectionStore(Protocol):
+    def project_root(self, path: Path, build_id: str) -> Path: ...
+
+    def document_identity(self, project_root: Path) -> tuple[int, ...]: ...
+
+    def reference_identities(
+        self, project_root: Path, paths: tuple[str, ...]
+    ) -> tuple[tuple[int, ...] | None, ...] | None:
+        """Device, file ID and change attributes per path. None for absent, outer None if unsafe."""
+        ...
+
+    def inspect(self, project_root: Path, build_id: str) -> ModelicaBuildFiles: ...
 
 
 class WorkerProtocolSemanticValidator(Protocol):
@@ -275,6 +303,14 @@ class ProjectRevisionRepository(Protocol):
     ) -> None: ...
 
 
+class ProjectAdoptionRepository(ProjectRevisionRepository, Protocol):
+    """Strict revision reads and exact conditional-save encoding for adoption."""
+
+    def load_adoption_revision(self, project_root: Path) -> ProjectRevision: ...
+
+    def encoded_document_sha256(self, project: SimulationProject) -> str: ...
+
+
 class ProjectSchemaMigrationRepository(Protocol):
     """Explicit, repository-owned 1.0 to 1.1 JSON migration boundary."""
 
@@ -321,6 +357,18 @@ class SimulationEngine(Protocol):
     def list_project_modelica_builds(
         self, project: SimulationProject
     ) -> tuple[ModelicaBuildProvenance, ...]: ...
+
+    def inspect_project_modelica_build(
+        self, project_root: str | Path, build_id: str
+    ) -> ModelicaBuildInspection: ...
+
+    def preview_project_modelica_adoption(
+        self, project_root: str | Path, build_id: str
+    ) -> ModelicaAdoptionPreview: ...
+
+    def adopt_project_modelica_build(
+        self, request: ModelicaAdoptionRequest
+    ) -> ModelicaAdoptionResult: ...
 
     def load_fmu(self, path: str | Path) -> ModelMetadata: ...
 

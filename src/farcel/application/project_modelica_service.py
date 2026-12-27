@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 
-from farcel.application.modelica_asset_staging import ModelicaAssetStagingService
+from farcel.application.modelica_asset_staging import ModelicaAssetStagingService, registration_failure
 from farcel.application.project_validation import ProjectValidator
 from farcel.contracts.errors import EngineError, ErrorCode
 from farcel.contracts.modelica_provenance import (
@@ -54,7 +54,8 @@ class ProjectModelicaService:
             )
         _require_valid_project(self._validator, root, revision.project, "pre_compile")
 
-        staged_build = self._staging_service.stage(request)
+        publication = self._staging_service.stage_for_registration(replace(request, project_root=root))
+        staged_build = publication.staged_build
         updated = replace(
             revision.project,
             model_assets=revision.project.model_assets + (staged_build.model_asset,),
@@ -64,13 +65,14 @@ class ProjectModelicaService:
         )
         try:
             _require_valid_project(self._validator, root, updated, "pre_persist")
+            self._staging_service.verify_publication(publication)
             self._repository.save_if_unchanged(
                 root,
                 updated,
                 revision.document_sha256,
             )
         except EngineError as exc:
-            raise _registration_failure(exc, staged_build.provenance) from None
+            raise registration_failure(exc, staged_build.provenance) from None
         return ProjectModelicaCompilation(updated, staged_build)
 
     @staticmethod
@@ -82,8 +84,13 @@ class ProjectModelicaService:
 
 def _request_root(request: ModelicaAssetStagingRequest) -> Path:
     try:
-        return Path(request.project_root)
-    except (TypeError, ValueError):
+        root = Path(request.project_root)
+        if not root.is_absolute():
+            if root.anchor:
+                raise ValueError("不支持依赖当前盘符的路径")
+            root = Path.cwd() / root
+        return root
+    except (OSError, TypeError, ValueError):
         raise EngineError(
             ErrorCode.CONFIG_ERROR,
             "project_root 必须是可解析的目录路径。",
@@ -125,27 +132,4 @@ def _require_valid_project(
                 for issue in report.issues
             ),
         },
-    )
-
-
-def _registration_failure(
-    failure: EngineError,
-    provenance: ModelicaBuildProvenance,
-) -> EngineError:
-    details = dict(failure.details)
-    details.update(
-        {
-            "unregistered_build": {
-                "build_id": provenance.build_id,
-                "fmu_relative_path": (
-                    f"modelica-builds/build-{provenance.build_id}/model/model.fmu"
-                ),
-            },
-        }
-    )
-    details.setdefault("stage", "project_persistence")
-    return EngineError(
-        failure.code,
-        "Modelica 构建包已发布，但 project.json 登记未完成。",
-        details,
     )

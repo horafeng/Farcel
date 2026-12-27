@@ -17,7 +17,9 @@ from farcel.application.graph_runner import GraphSimulationRunner
 from farcel.application.graph_runtime_factory import GraphRuntimeBindingsFactory
 from farcel.application.graph_validation import GraphValidator
 from farcel.application.modelica_service import ModelicaService
+from farcel.application.modelica_adoption import ModelicaAdoptionService
 from farcel.application.project_modelica_service import ProjectModelicaService
+from farcel.application.modelica_build_inspection import ModelicaBuildInspectionService
 from farcel.application.project_schema_migration import ProjectSchemaMigrationService
 from farcel.application.distributed_execution import DistributedGraphExecutor
 from farcel.application.execution_plan import ExecutionPlanValidator, resolve_node_placement
@@ -52,11 +54,17 @@ from farcel.contracts.modelica import (
     ModelicaEnvironmentInfo,
     ModelicaEnvironmentStatus,
 )
+from farcel.contracts.modelica_adoption import (
+    ModelicaAdoptionPreview,
+    ModelicaAdoptionRequest,
+    ModelicaAdoptionResult,
+)
 from farcel.contracts.modelica_provenance import (
     ModelicaAssetStagingRequest,
     ModelicaBuildProvenance,
     ProjectModelicaCompilation,
 )
+from farcel.contracts.modelica_inspection import ModelicaBuildInspection
 from farcel.contracts.graph import (
     GraphSimulationConfig,
     GraphSimulationResult,
@@ -114,6 +122,8 @@ class FarcelEngine:
         modelica_service: ModelicaService | None = None,
         project_modelica_service: ProjectModelicaService | None = None,
         project_schema_migration_service: ProjectSchemaMigrationService | None = None,
+        modelica_build_inspection_service: ModelicaBuildInspectionService | None = None,
+        modelica_adoption_service: ModelicaAdoptionService | None = None,
     ) -> None:
         self._importer = importer
         self._project_repository = project_repository
@@ -126,6 +136,8 @@ class FarcelEngine:
         self._modelica_service = modelica_service
         self._project_modelica_service = project_modelica_service
         self._project_schema_migration_service = project_schema_migration_service
+        self._modelica_build_inspection_service = modelica_build_inspection_service
+        self._modelica_adoption_service = modelica_adoption_service
         self._models: dict[str, ModelMetadata] = {}
         self._sessions: dict[str, _SessionRecord] = {}
         self._co_simulation_runner: ExecutionRunner = CoSimulationRunner(session_factory)
@@ -197,6 +209,29 @@ class FarcelEngine:
         metadata = self._importer.load(Path(path))
         self._models[metadata.model_id] = metadata
         return metadata
+
+    def inspect_project_modelica_build(
+        self, project_root: str | Path, build_id: str
+    ) -> ModelicaBuildInspection:
+        if self._modelica_build_inspection_service is None:
+            raise EngineError(ErrorCode.NOT_IMPLEMENTED, "未配置 Modelica 构建检查服务。")
+        return self._modelica_build_inspection_service.inspect(project_root, build_id)
+
+    def preview_project_modelica_adoption(
+        self, project_root: str | Path, build_id: str
+    ) -> ModelicaAdoptionPreview:
+        """只读预览构建包的采纳资格、候选登记和确认凭据。"""
+        if self._modelica_adoption_service is None:
+            raise EngineError(ErrorCode.NOT_IMPLEMENTED, "未配置 Modelica 构建采纳服务。")
+        return self._modelica_adoption_service.preview_project_modelica_adoption(project_root, build_id)
+
+    def adopt_project_modelica_build(
+        self, request: ModelicaAdoptionRequest
+    ) -> ModelicaAdoptionResult:
+        """使用明确确认的预览凭据采纳构建包，返回复核后的登记结果。"""
+        if self._modelica_adoption_service is None:
+            raise EngineError(ErrorCode.NOT_IMPLEMENTED, "未配置 Modelica 构建采纳服务。")
+        return self._modelica_adoption_service.adopt_project_modelica_build(request)
 
     def validate_config(
         self, metadata: ModelMetadata, config: SimulationConfig

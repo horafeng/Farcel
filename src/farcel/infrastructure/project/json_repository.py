@@ -47,6 +47,30 @@ class _ProjectFormatError(ValueError):
     pass
 
 
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # JSON escapes can decode to lone surrogates even in valid UTF-8 input.
+    # Nested objects have already passed this hook.
+    def check_strings(value: Any) -> None:
+        if isinstance(value, str):
+            value.encode("utf-8")
+        elif isinstance(value, list):
+            for item in value:
+                check_strings(item)
+
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise _ProjectFormatError("project.json 包含重复字段")
+        check_strings(key)
+        check_strings(value)
+        result[key] = value
+    return result
+
+
+def _reject_constant(value: str) -> None:
+    raise _ProjectFormatError("project.json 包含非有限数值")
+
+
 class LocalJsonProjectRepository:
     """Persist a SimulationProject as a canonical ``project.json`` document."""
 
@@ -58,6 +82,27 @@ class LocalJsonProjectRepository:
         project_path = Path(project_root) / _PROJECT_FILENAME
         project, document_bytes = _read_project_with_bytes(project_path)
         return ProjectRevision(project, _sha256_bytes(document_bytes))
+
+    def load_adoption_revision(self, project_root: Path) -> ProjectRevision:
+        path = Path(project_root) / _PROJECT_FILENAME
+        try:
+            raw = path.read_bytes()
+            digest = _sha256_bytes(raw)
+            document = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object,
+                                  parse_constant=_reject_constant)
+            project = _decode_project(document)
+            return ProjectRevision(project, digest)
+        except OSError as exc:
+            raise _io_error("无法读取待采纳的 project.json", path, exc) from None
+        except (TypeError, ValueError, RecursionError, OverflowError) as exc:
+            raise _format_error("project.json 未通过采纳格式检查", path, exc) from None
+
+    def encoded_document_sha256(self, project: SimulationProject) -> str:
+        path = Path(_PROJECT_FILENAME)
+        try:
+            return _sha256_bytes(_encode_project_text(project, path).encode("utf-8"))
+        except (ValueError, RecursionError, OverflowError) as exc:
+            raise _format_error("无法计算候选项目文档摘要", path, exc) from None
 
     def load_1_0_migration_candidate(
         self, project_root: Path
@@ -197,6 +242,7 @@ def _replace_project_text_if_unchanged(
     """
 
     temporary_path: Path | None = None
+    replace_started = False
     try:
         with tempfile.NamedTemporaryFile(
             mode="w",
@@ -213,12 +259,16 @@ def _replace_project_text_if_unchanged(
             os.fsync(stream.fileno())
         if _sha256_bytes(project_path.read_bytes()) != expected_sha256:
             raise _project_conflict_error(project_path)
+        replace_started = True
         os.replace(temporary_path, project_path)
         temporary_path = None
     except EngineError:
         raise
     except OSError as exc:
-        raise _io_error("无法条件保存 project.json", project_path, exc) from None
+        error = _io_error("无法条件保存 project.json", project_path, exc)
+        raise EngineError(error.code, error.message, {
+            **error.details, "write_state": "UNKNOWN" if replace_started else "NOT_WRITTEN",
+        }) from None
     finally:
         if temporary_path is not None:
             try:
