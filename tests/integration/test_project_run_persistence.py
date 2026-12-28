@@ -10,6 +10,7 @@ from farcel.application.project_service import ProjectService
 from farcel.application.project_validation import ProjectValidator
 from farcel.contracts import (
     EngineError,
+    ProjectRevision,
     ErrorCode,
     GraphSimulationConfig,
     GraphSimulationResult,
@@ -99,11 +100,17 @@ class ProjectRunPersistenceFailureIntegrationTests(unittest.TestCase):
 
 
 class _FailingProjectRepository:
+    def prepare_edit(self, root, project, *, expected_revision):
+        def commit(updated):
+            self.save(root, updated)
+            return ProjectRevision(updated, "a" * 64)
+        return project, commit
+
     def save(self, project_root: Path, project: SimulationProject) -> None:
         raise EngineError(
             ErrorCode.PROJECT_IO_ERROR,
             "project save failed",
-            {"path": str(Path(project_root) / "project.json"), "diagnostic": "disk full"},
+            {"path": str(Path(project_root) / "project.json"), "diagnostic": "disk full", "write_state": "NOT_WRITTEN"},
         )
 
     def load(self, project_root: Path) -> SimulationProject:

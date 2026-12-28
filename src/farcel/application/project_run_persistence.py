@@ -11,8 +11,8 @@ from farcel.application.project_results import build_project_run_artifact
 from farcel.contracts.errors import EngineError, ErrorCode
 from farcel.contracts.graph import GraphSimulationResult
 from farcel.contracts.models import ValidationIssue
-from farcel.contracts.ports import ProjectRepository, ProjectRunArtifactRepository
-from farcel.contracts.project import ProjectRunRecord, SimulationProject
+from farcel.contracts.ports import ProjectEditRepository, ProjectRepository, ProjectRunArtifactRepository
+from farcel.contracts.project import ProjectRevision, ProjectRunRecord, SimulationProject
 
 
 class ProjectRunPersistenceService:
@@ -35,6 +35,18 @@ class ProjectRunPersistenceService:
         case_id: str,
         result: GraphSimulationResult,
     ) -> tuple[SimulationProject, ProjectRunRecord]:
+        """Standalone persistence accepts only new or unchanged projects."""
+        if not isinstance(self._project_repository, ProjectEditRepository):
+            raise EngineError(ErrorCode.NOT_IMPLEMENTED, "项目仓储不支持条件写入")
+        root = Path(project_root)
+        snapshot, commit = self._project_repository.prepare_edit(root, project, expected_revision=None)
+        revision, record = self.persist_revision(root, snapshot, case_id, result, commit=commit)
+        return revision.project, record
+
+    def persist_revision(
+        self, project_root: Path, project: SimulationProject, case_id: str,
+        result: GraphSimulationResult, *, commit: Callable[[SimulationProject], ProjectRevision],
+    ) -> tuple[ProjectRevision, ProjectRunRecord]:
         run_id = self._run_id_factory()
         if any(record.run_id == run_id for record in project.run_history):
             raise _duplicate_run_id_error()
@@ -54,22 +66,17 @@ class ProjectRunPersistenceService:
             run_history=project.run_history + (record,),
         )
         try:
-            self._project_repository.save(project_root, updated_project)
+            revision = commit(updated_project)
         except EngineError as error:
-            details = dict(error.details)
-            details.update(
-                {
-                    "run_id": run_id,
-                    "orphan_result_path": result_path,
-                    "history_committed": False,
-                }
-            )
-            raise EngineError(
-                error.code,
-                "result artifact 已保存，但 project.json 更新失败",
-                details,
-            ) from None
-        return updated_project, record
+            details = dict(error.details, run_id=run_id)
+            if details.get("write_state") == "NOT_WRITTEN":
+                details.update(orphan_result_path=result_path, history_committed=False)
+                message = "result artifact 已保存，但 project.json 未更新"
+            else:
+                details.update(result_path=result_path, write_state="UNKNOWN")
+                message = "结果已保存，运行历史写入状态未知，请重新打开项目核对，禁止自动重试。"
+            raise EngineError(error.code, message, details) from None
+        return revision, record
 
 
 def _generate_run_id() -> str:

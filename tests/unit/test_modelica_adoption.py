@@ -91,10 +91,15 @@ class AdoptionRepositoryTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(raw).hexdigest(), revision.document_sha256)
         self.assertNotEqual(revision.document_sha256, self.repo.encoded_document_sha256(self.project))
 
-    def test_duplicate_top_level_rejected_without_changing_regular_load(self):
+    def test_duplicate_top_level_rejected_by_regular_and_adoption_reads(self):
+        self.assertEqual(self.project, self.repo.load_with_revision(self.root).project)
         raw = self.path.read_bytes().replace(b"{", b'{"model_assets":[],', 1)
         self.reject(raw)
-        self.assertEqual(self.project, self.repo.load_with_revision(self.root).project)
+        for load in (self.repo.load, self.repo.load_with_revision):
+            with self.subTest(load=load), self.assertRaises(EngineError) as caught:
+                load(self.root)
+            self.assertEqual(ErrorCode.PROJECT_FORMAT_ERROR, caught.exception.code)
+            self.assertEqual(raw, self.path.read_bytes())
 
     def test_nested_and_escaped_duplicates(self):
         raw = self.path.read_bytes()

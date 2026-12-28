@@ -27,7 +27,7 @@
 
 ### SimulationProject workflow
 
-- `save_project` / `open_project`：结构化 `project.json` persistence；
+- `save_project` / `open_project` / `open_project_with_revision`：结构化 `project.json` persistence；
 - `validate_project`：显式 project semantic validation；
 - `run_project_case`：执行一个 `SimulationCase`、保存 artifact，并返回更新后的
   project history；当前仅走 local graph path，不持久化或接受 distributed
@@ -387,7 +387,7 @@ Farcel 处理 capability-enabled FMI 3 Event Mode 与 Early Return，并支持�
 进入 GUI 集成时建议冻结以下 v1 消费面：
 
 - `create_backend()`；
-- 高层方法 `load_fmu`、`validate_config`、`run_fmu`、`export_result`、`validate_graph`、`run_graph`、`export_graph_result`、`save_project`、`open_project`、`validate_project`、`run_project_case`、`run_project_cases`、`load_project_run`、`compare_project_runs`；
+- 高层方法 `load_fmu`、`validate_config`、`run_fmu`、`export_result`、`validate_graph`、`run_graph`、`export_graph_result`、`save_project`、`open_project`、`open_project_with_revision`、`validate_project`、`run_project_case`、`run_project_cases`、`load_project_run`、`compare_project_runs`；
 - 本文列出的 `ModelMetadata`、`SimulationConfig`、`SimulationGraph`、`GraphSimulationConfig`、`GraphSimulationResult`、`ValidationReport`、`SimulationResult`、`ResultChunk`、`RunControl`、`RunProgress`、`ExportReport` 字段；
 - `EngineError.code/message/details`，以及 CONFIG_ERROR 的 issue `field/code/message` schema；
 - FMI 2/3 对同一高层工作流透明的原则。
@@ -500,17 +500,25 @@ GUI code constructs and edits immutable-style `ModelAsset`, `SimulationCase`,
 and `SimulationProject` DTOs, then uses only the backend facade:
 
 ```python
-backend.save_project(project_root, project)
-project = backend.open_project(project_root)
-backend.validate_project(project_root, project)
-project, record, result = backend.run_project_case(
-    project_root,
-    project,
-    case_id,
-    control=control,
-    on_progress=on_progress,
+from dataclasses import replace
+from farcel import create_backend
+from farcel.contracts import ProjectRevision
+
+backend = create_backend()
+# For a new project, use state = backend.save_project(project_root, project).
+state: ProjectRevision = backend.open_project_with_revision(project_root)
+edited = replace(state.project, name="Plant study")
+state = backend.save_project(
+    project_root, edited, expected_revision=state.document_sha256,
 )
-artifact = backend.load_project_run(project_root, project, record.run_id)
+backend.validate_project(project_root, state.project)
+project, record, result = backend.run_project_case(
+    project_root, state.project, case_id,
+    expected_revision=state.document_sha256,
+    control=control, on_progress=on_progress,
+)
+state = backend.open_project_with_revision(project_root)
+artifact = backend.load_project_run(project_root, state.project, record.run_id)
 ```
 
 `open_project` and `save_project` are structural persistence operations. They
@@ -541,6 +549,50 @@ infrastructure, FMPy, or a JSON codec.
 
 ### Running, stopping, and updating state
 
+Keep **one active editor per project** as a GUI workflow rule. Store the
+absolute project directory, the whole `ProjectRevision` and a separate editable
+form together. The facade anchors a relative directory once per operation,
+including the entire batch. It cannot pin a relative name across separate calls.
+No backend instance tracks object identity or a last-opened revision.
+
+- `open_project_with_revision` returns the project and the SHA-256 of the
+  original document bytes from the same read. Keep that digest with the form
+  through copies, undo and reconstruction. The GUI never computes it.
+- `save_project` returns the committed `ProjectRevision` (previously `None`).
+  Save, run and batch accept keyword-only `expected_revision` as a digest
+  string. Unsaved edits can be run with the form's original digest. Use the
+  returned pair after save. Runs still return their original tuple or batch
+  result. Reopen the **whole pair** after a run before editing again. A later
+  writer may already have changed the document.
+- Legacy `open_project` still returns a DTO. Without a digest the default
+  backend allows initial creation, a first run with no document, or content
+  matching the existing document after typed JSON normalization. A changed
+  existing form needs its original digest. Always supply it for existing
+  projects, including unchanged ones, to detect deletion or byte-only changes.
+- On `PROJECT_CONFLICT`, stop. Keep the unsaved form separately, reopen the
+  full current state and let the user reapply intended changes to that state.
+  Never attach a refreshed token to the old DTO or automatically retry.
+  Unreadable or unsupported documents require separate recovery.
+- Preserve project ID, schema, complete history, Modelica provenance and
+  registered FMU paths and hashes. Normal names, cases, settings, ordinary
+  assets and registered asset display names remain editable. History removal,
+  repair of managed fields and full Save As are outside this workflow.
+- After explicit migration or Modelica registration, discard stale panel
+  state and reopen with `open_project_with_revision`. For either `ADOPTED`
+  or `ALREADY_REGISTERED`, use the verified `response.project` and
+  `response.document_sha256` together or reopen the whole pair. Keep the
+  separate preview and confirmation protocol for adoption.
+
+Cooperating local Farcel writers use a short-lived `.farcel-project.lock`
+directory during the final check and replacement. No lock is held during
+simulation. A busy lock fails immediately with `PROJECT_CONFLICT` and
+`stage=write_lock`. After an abnormal exit a lock can remain. Only after
+checking that all writers have exited may an operator remove the empty lock
+directory and reopen the project. The GUI must never break the lock itself.
+External tools ignoring the lock, older versions, and network filesystems
+are outside this guarantee. Result files and the project document are
+separate writes.
+
 `run_project_case` is synchronous and blocking, just like `run_fmu` and
 `run_graph`. The backend creates no GUI worker and is not declared thread-safe.
 The GUI owns worker scheduling: run it outside the UI thread and marshal the
@@ -549,13 +601,13 @@ per run and call `control.request_stop()` from the Stop action. Stop is
 cooperative and non-preemptive; a returned `STOPPED` `GraphSimulationResult` is
 still persisted as a valid history item.
 
-The input `SimulationProject` is unchanged. After success the GUI must replace
-its current state with the returned `project`, refresh its Run History panel
-from `project.run_history`, and treat success as meaning result artifact and
-updated `project.json` are already committed. If artifact save succeeds but
-`project.json` save fails, the `EngineError` can contain `run_id`,
-`orphan_result_path`, and `history_committed=False`; GUI reports that outcome
-but must not delete the orphan artifact itself.
+The input `SimulationProject` is unchanged. On success both the result and
+history have been written. Refresh all panels from the newly opened pair.
+If the artifact was saved but publication failed, inspect `EngineError.details`.
+With `write_state="NOT_WRITTEN"` the error identifies `run_id`,
+`orphan_result_path` and `history_committed=False`. With `write_state="UNKNOWN"`
+it gives `run_id` and `result_path`. Reopen and check the history by ID.
+Do not assume a failed write, delete the result or automatically retry.
 
 ### Serial batch execution
 
@@ -564,26 +616,27 @@ but must not delete the orphan artifact itself.
 ```python
 batch = backend.run_project_cases(
     project_root,
-    project,
+    state.project,
     ("baseline", "high_gain", "low_gain"),
+    expected_revision=state.document_sha256,
     control=control,
     on_progress=on_batch_progress,
 )
-project = batch.updated_project
+state = backend.open_project_with_revision(project_root)
 ```
 
 The caller order is the execution and `batch.items` order. Each item delegates
 to the existing `run_project_case()` workflow and therefore owns an independent
 run ID, artifact, result file, and `ProjectRunRecord`; there is no `batch.json`,
 batch persistence record, transaction, or rollback. The next item uses the
-previous item's returned `updated_project`, so its history includes every
-already committed batch item.
+previous item's committed project and the digest of the bytes actually written.
+It never refreshes the digest from disk between items.
 
 The request is preflight-validated before the first case starts: an empty,
 duplicate, or unknown case ID raises `CONFIG_ERROR` and creates no artifact.
 If an item fails, its original `EngineError` code/details are retained with batch
 context; earlier committed items remain available and the GUI may call
-`open_project(project_root)` to reload current history. A pre-start stop raises
+`open_project_with_revision(project_root)` to reload the full state. A pre-start stop raises
 `CANCELLED`; a stopped item is retained in `batch.items`, sets `batch.stopped`,
 and prevents the next item from starting. A stop between items returns the
 already committed partial batch rather than discarding it.
@@ -671,7 +724,10 @@ as N/A reasons, but must not replace the backend statistic definition, re-read
 The complete synchronous public handoff is:
 
 ```python
-batch = backend.run_project_cases(project_root, project, case_ids)
+batch = backend.run_project_cases(
+    project_root, state.project, case_ids, expected_revision=state.document_sha256,
+)
+state = backend.open_project_with_revision(project_root)
 artifacts = tuple(
     backend.load_project_run(project_root, batch.updated_project, item.record.run_id)
     for item in batch.items
@@ -808,7 +864,8 @@ backend = create_backend()
 project = backend.open_project(project_root)
 if project.schema_version == "1.0":
     # 这必须由用户确认后明确调用，绝不自动迁移。
-    project = backend.migrate_project_schema(project_root).project
+    backend.migrate_project_schema(project_root)
+    project = backend.open_project_with_revision(project_root).project
 
 request = ModelicaAssetStagingRequest(
     project_root=project_root,
@@ -825,7 +882,7 @@ else:
     asset = registration.staged_build.model_asset
     provenance = registration.staged_build.provenance
     assert provenance.fmu_asset_id == asset.asset_id
-    reopened = backend.open_project(project_root)
+    state = backend.open_project_with_revision(project_root)
 ```
 
 `compile_project_modelica(project, request)` 会先确认调用者持有的 Project 与磁盘内容一致，

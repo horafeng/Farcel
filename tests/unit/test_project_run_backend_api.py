@@ -67,7 +67,7 @@ class ProjectRunBackendApiTests(unittest.TestCase):
         loaded = engine.load_project_run("project-root", _project(record_a, record_b), "run-B")
 
         self.assertIs(loaded, artifact)
-        self.assertEqual(repository.load_calls, [(Path("project-root"), "results/run-B.json")])
+        self.assertEqual(repository.load_calls, [(Path("project-root").absolute(), "results/run-B.json")])
 
     def test_unknown_and_duplicate_run_ids_do_not_call_repository(self) -> None:
         for project, run_id, expected_code in (

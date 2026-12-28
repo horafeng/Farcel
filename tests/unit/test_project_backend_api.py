@@ -4,6 +4,7 @@ import unittest
 from farcel.application.engine import FarcelEngine
 from farcel.contracts import (
     EngineError,
+    ProjectRevision,
     ErrorCode,
     ModelicaAssetStagingRequest,
     SimulationProject,
@@ -29,6 +30,12 @@ class _ProjectRepository:
             raise self.load_error
         return self.project
 
+    def prepare_edit(self, root, project, *, expected_revision):
+        def commit(updated):
+            self.save(root, updated)
+            return ProjectRevision(updated, "a" * 64)
+        return project, commit
+
     def save(self, project_root: Path, project: SimulationProject) -> None:
         self.saved.append((project_root, project))
         if self.save_error is not None:
@@ -45,8 +52,18 @@ class ProjectBackendApiTests(unittest.TestCase):
         opened = engine.open_project("project-root")
 
         self.assertIs(opened, invalid_project)
-        self.assertEqual(repository.saved, [(Path("project-root"), invalid_project)])
-        self.assertEqual(repository.loaded_roots, [Path("project-root")])
+        self.assertEqual(repository.saved, [(Path("project-root").absolute(), invalid_project)])
+        self.assertEqual(repository.loaded_roots, [Path("project-root").absolute()])
+
+    def test_unguarded_custom_adapter_is_rejected_before_writing(self):
+        class Legacy:
+            def save(self, root, project):
+                raise AssertionError("unconditional write")
+        engine = FarcelEngine(_Importer(), project_repository=Legacy())
+        for kwargs in ({}, {"expected_revision": "a" * 64}):
+            with self.assertRaises(EngineError) as error:
+                engine.save_project("root", SimulationProject("p", "P"), **kwargs)
+            self.assertIs(error.exception.code, ErrorCode.NOT_IMPLEMENTED)
 
     def test_validate_project_returns_valid_report(self) -> None:
         engine = FarcelEngine(_Importer())

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 import unittest
 from types import SimpleNamespace
@@ -33,12 +34,16 @@ class _Repository:
     def load_with_revision(self, root: Path) -> ProjectRevision:
         return self.revision
 
+    def encoded_document_sha256(self, project: SimulationProject) -> str:
+        return sha256(repr(project).encode()).hexdigest()
+
     def save_if_unchanged(
         self, root: Path, project: SimulationProject, revision: str
-    ) -> None:
+    ) -> ProjectRevision:
         self.saved.append((root, project, revision))
         if self.save_error is not None:
             raise self.save_error
+        return ProjectRevision(project, self.encoded_document_sha256(project))
 
 
 class _StagingService:

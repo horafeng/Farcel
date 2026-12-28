@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from collections.abc import Callable
-from typing import Any, Mapping, Protocol
+from typing import Any, Mapping, Protocol, runtime_checkable
 
 from farcel.contracts.distributed import ExecutionPlan
 from farcel.contracts.modelica import (
@@ -290,25 +290,35 @@ class ProjectRepository(Protocol):
     def save(self, project_root: Path, project: SimulationProject) -> None: ...
 
 
+@runtime_checkable
 class ProjectRevisionRepository(Protocol):
     """Optimistic-concurrency persistence boundary for Project mutations."""
 
     def load_with_revision(self, project_root: Path) -> ProjectRevision: ...
+
+    def encoded_document_sha256(self, project: SimulationProject) -> str: ...
 
     def save_if_unchanged(
         self,
         project_root: Path,
         project: SimulationProject,
         expected_document_sha256: str,
-    ) -> None: ...
+    ) -> ProjectRevision | None: ...
+
+
+@runtime_checkable
+class ProjectEditRepository(ProjectRepository, Protocol):
+    """Pin a conditional project commit before a public save or run."""
+
+    def prepare_edit(
+        self, project_root: Path, project: SimulationProject, *, expected_revision: str | None
+    ) -> tuple[SimulationProject, Callable[[SimulationProject], ProjectRevision]]: ...
 
 
 class ProjectAdoptionRepository(ProjectRevisionRepository, Protocol):
     """Strict revision reads and exact conditional-save encoding for adoption."""
 
     def load_adoption_revision(self, project_root: Path) -> ProjectRevision: ...
-
-    def encoded_document_sha256(self, project: SimulationProject) -> str: ...
 
 
 class ProjectSchemaMigrationRepository(Protocol):

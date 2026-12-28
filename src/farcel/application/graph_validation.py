@@ -51,9 +51,9 @@ class GraphValidator:
             for issue in timing_issues
         ):
             duration_ratio = (
-                (config.stop_time - config.start_time) / config.communication_step
+                (float(config.stop_time) - float(config.start_time)) / config.communication_step
             )
-            if not math.isclose(
+            if not math.isfinite(duration_ratio) or not math.isclose(
                 duration_ratio,
                 round(duration_ratio),
                 rel_tol=0.0,

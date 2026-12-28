@@ -4,6 +4,7 @@ import unittest
 from farcel.application.project_run_persistence import ProjectRunPersistenceService
 from farcel.contracts import (
     EngineError,
+    ProjectRevision,
     ErrorCode,
     GraphSimulationConfig,
     GraphSimulationResult,
@@ -36,6 +37,12 @@ class _ProjectRepository:
         self.log = log
         self.error = error
         self.saved = []
+
+    def prepare_edit(self, root, project, *, expected_revision):
+        def commit(updated):
+            self.save(root, updated)
+            return ProjectRevision(updated, "a" * 64)
+        return project, commit
 
     def save(self, project_root, project) -> None:
         self.log.append("project-save")
@@ -103,7 +110,7 @@ class ProjectRunPersistenceTests(unittest.TestCase):
     def test_project_failure_preserves_error_details_and_reports_orphan_artifact(self) -> None:
         log: list[str] = []
         original_error = EngineError(
-            ErrorCode.PROJECT_IO_ERROR, "save failed", {"path": "project.json", "diagnostic": "disk full"}
+            ErrorCode.PROJECT_IO_ERROR, "save failed", {"path": "project.json", "diagnostic": "disk full", "write_state": "NOT_WRITTEN"}
         )
         service = ProjectRunPersistenceService(
             _ProjectRepository(log, error=original_error), _ArtifactRepository(log), lambda: "run-failed"
@@ -117,7 +124,7 @@ class ProjectRunPersistenceTests(unittest.TestCase):
         self.assertEqual(
             raised.exception.details,
             {
-                "path": "project.json", "diagnostic": "disk full", "run_id": "run-failed",
+                "path": "project.json", "diagnostic": "disk full", "write_state": "NOT_WRITTEN", "run_id": "run-failed",
                 "orphan_result_path": "results/run-failed.json", "history_committed": False,
             },
         )
