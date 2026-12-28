@@ -6,6 +6,7 @@ import PySide6, FMPy implementation modules, or require OpenModelica.
 
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -197,6 +198,32 @@ class ModelicaFrontendPublicWorkflowTests(unittest.TestCase):
             )
             self.assertEqual(before, (root / "project.json").read_bytes())
             self.assertEqual(opened, backend.open_project(root))
+
+    def test_stale_edit_cannot_unregister_adopted_build(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            backend = create_backend()
+            original = SimulationProject("frontend", "Original", schema_version="1.1")
+            backend.save_project(root, original)
+            build_id = "b" * 32
+            _publish_synthetic_package(root, build_id)
+            preview = backend.preview_project_modelica_adoption(root, build_id)
+            adopted = backend.adopt_project_modelica_build(
+                ModelicaAdoptionRequest(root, preview.evidence, confirmed=True)
+            ).project
+            base = backend.open_project_with_revision(root)
+            asset = adopted.model_assets[0]
+            substituted = replace(adopted, model_assets=(replace(asset, sha256="0" * 64),))
+            for stale in (original, replace(original, name="Old form"), substituted):
+                with self.assertRaises(EngineError) as raised:
+                    backend.save_project(root, stale, expected_revision=base.document_sha256)
+                self.assertIs(raised.exception.code, ErrorCode.PROJECT_CONFLICT)
+            self.assertEqual(backend.open_project(root), adopted)
+            renamed = replace(adopted, model_assets=(replace(asset, display_name="New label"),))
+            backend.save_project(root, renamed, expected_revision=base.document_sha256)
+            self.assertEqual(backend.open_project(root), renamed)
+            self.assertIs(backend.inspect_project_modelica_build(root, build_id).status,
+                          ModelicaBuildStatus.REGISTERED)
 
     def test_frontend_can_preview_confirm_adopt_and_reopen_modelica_build(self) -> None:
         backend = create_backend()

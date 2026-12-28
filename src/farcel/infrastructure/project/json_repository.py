@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 import hashlib
 import json
 import math
@@ -75,8 +76,7 @@ class LocalJsonProjectRepository:
     """Persist a SimulationProject as a canonical ``project.json`` document."""
 
     def load(self, project_root: Path) -> SimulationProject:
-        project_path = Path(project_root) / _PROJECT_FILENAME
-        return _read_project(project_path)
+        return self.load_with_revision(project_root).project
 
     def load_with_revision(self, project_root: Path) -> ProjectRevision:
         project_path = Path(project_root) / _PROJECT_FILENAME
@@ -84,18 +84,8 @@ class LocalJsonProjectRepository:
         return ProjectRevision(project, _sha256_bytes(document_bytes))
 
     def load_adoption_revision(self, project_root: Path) -> ProjectRevision:
-        path = Path(project_root) / _PROJECT_FILENAME
-        try:
-            raw = path.read_bytes()
-            digest = _sha256_bytes(raw)
-            document = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object,
-                                  parse_constant=_reject_constant)
-            project = _decode_project(document)
-            return ProjectRevision(project, digest)
-        except OSError as exc:
-            raise _io_error("无法读取待采纳的 project.json", path, exc) from None
-        except (TypeError, ValueError, RecursionError, OverflowError) as exc:
-            raise _format_error("project.json 未通过采纳格式检查", path, exc) from None
+        project, raw = _read_project_with_bytes(Path(project_root) / _PROJECT_FILENAME)
+        return ProjectRevision(project, _sha256_bytes(raw))
 
     def encoded_document_sha256(self, project: SimulationProject) -> str:
         path = Path(_PROJECT_FILENAME)
@@ -126,7 +116,10 @@ class LocalJsonProjectRepository:
         ):
             raise _format_error("Project schema 迁移候选无效", project_path, ValueError("candidate"))
         current, original_bytes = _read_project_with_bytes(project_path)
-        if current != candidate.project or _sha256_bytes(original_bytes) != candidate.document_sha256:
+        if (
+            _sha256_bytes(original_bytes) != candidate.document_sha256
+            or self.encoded_document_sha256(current) != self.encoded_document_sha256(candidate.project)
+        ):
             raise _io_error("迁移期间 project.json 已被修改，拒绝覆盖", project_path, ValueError("conflict"))
 
         migrated = replace(
@@ -146,126 +139,171 @@ class LocalJsonProjectRepository:
             f"{_PROJECT_FILENAME}.1.0-backup-{candidate.document_sha256}.json"
         )
         _write_backup_without_overwrite(backup_path, original_bytes, project_path)
-        _replace_if_unchanged(project_path, text, candidate.document_sha256)
+        _replace_project_text(project_path, text, expected_sha256=candidate.document_sha256)
         return ProjectSchemaMigrationResult(migrated, backup_path.name)
 
     def save(self, project_root: Path, project: SimulationProject) -> None:
-        project_path = Path(project_root) / _PROJECT_FILENAME
-        _replace_project_text(project_path, _encode_project_text(project, project_path))
+        """Unconditional structural fixture/repair primitive. Never use for public edits."""
+        path = Path(project_root) / _PROJECT_FILENAME
+        _replace_project_text(path, _encode_project_text(project, path))
+
+    def prepare_edit(
+        self, project_root: Path, project: SimulationProject, *, expected_revision: str | None
+    ) -> tuple[SimulationProject, Callable[[SimulationProject], ProjectRevision]]:
+        path = project_root / _PROJECT_FILENAME
+        # A codec round trip isolates caller-owned mappings and normalizes arrays.
+        text = _encode_project_text(project, path)
+        snapshot = _decode_project_bytes(path, text.encode("utf-8"))
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            if expected_revision is not None:
+                raise _project_conflict_error(path) from None
+
+            def create(updated: SimulationProject) -> ProjectRevision:
+                encoded = _encode_project_text(updated, path)
+                _replace_project_text(path, encoded, create_only=True)
+                return ProjectRevision(updated, _sha256_bytes(encoded.encode("utf-8")))
+
+            return snapshot, create
+        except (OSError, ValueError) as exc:
+            raise _io_error("无法读取 project.json", path, exc) from None
+
+        digest = _sha256_bytes(raw)
+        if expected_revision is not None and (
+            not isinstance(expected_revision, str) or expected_revision != digest
+        ):
+            raise _project_conflict_error(path)
+        current = _decode_project_bytes(path, raw)
+        # A tokenless caller may only submit the exact canonical content.
+        # Python value equality conflates True, 1 and 1.0.
+        if expected_revision is None and text != _encode_project_text(current, path):
+            raise _project_conflict_error(path)
+        _check_managed_state(path, current, snapshot)
+
+        def commit(updated: SimulationProject) -> ProjectRevision:
+            return self.save_if_unchanged(project_root, updated, digest)
+
+        return snapshot, commit
 
     def save_if_unchanged(
         self,
         project_root: Path,
         project: SimulationProject,
         expected_document_sha256: str,
-    ) -> None:
-        project_path = Path(project_root) / _PROJECT_FILENAME
+    ) -> ProjectRevision:
+        path = Path(project_root) / _PROJECT_FILENAME
         if not _is_sha256(expected_document_sha256):
-            raise _format_error("Project revision 标识无效", project_path, ValueError("revision"))
-        _replace_project_text_if_unchanged(
-            project_path,
-            _encode_project_text(project, project_path),
-            expected_document_sha256,
-        )
+            raise _format_error("Project revision 标识无效", path, ValueError("revision"))
+        text = _encode_project_text(project, path)
+        _replace_project_text(path, text, expected_sha256=expected_document_sha256)
+        return ProjectRevision(project, _sha256_bytes(text.encode("utf-8")))
 
 
-def _read_project(project_path: Path) -> SimulationProject:
-    return _read_project_with_bytes(project_path)[0]
+def _check_managed_state(
+    path: Path, current: SimulationProject, edited: SimulationProject
+) -> None:
+    """Ordinary edits cannot reverse migration, registration or run commits."""
+    if (
+        current.project_id != edited.project_id
+        or current.schema_version != edited.schema_version
+        or json.dumps([_encode_run_record(r) for r in current.run_history])
+        != json.dumps([_encode_run_record(r) for r in edited.run_history])
+        or current.modelica_build_provenance != edited.modelica_build_provenance
+    ):
+        raise _project_conflict_error(path)
+    registered = {build.fmu_asset_id for build in current.modelica_build_provenance}
+    before = {
+        a.asset_id: (a.relative_path, a.sha256) for a in current.model_assets if a.asset_id in registered
+    }
+    after = {
+        a.asset_id: (a.relative_path, a.sha256) for a in edited.model_assets if a.asset_id in registered
+    }
+    if before != after:
+        raise _project_conflict_error(path)
 
 
 def _encode_project_text(project: SimulationProject, project_path: Path) -> str:
     try:
         document = _encode_project(project)
-        return json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
-    except (AttributeError, TypeError, ValueError, _ProjectFormatError) as exc:
+        text = json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+        text.encode("utf-8")
+        return text
+    except (AttributeError, TypeError, ValueError, OverflowError, RecursionError) as exc:
         raise _format_error("SimulationProject 无法编码为 project.json", project_path, exc) from None
 
 
 def _read_project_with_bytes(project_path: Path) -> tuple[SimulationProject, bytes]:
     try:
-        document_bytes = project_path.read_bytes()
-        text = document_bytes.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise _format_error("project.json 不是有效 UTF-8", project_path, exc) from None
-    except OSError as exc:
+        raw = project_path.read_bytes()
+    except (OSError, ValueError) as exc:
         raise _io_error("无法读取 project.json", project_path, exc) from None
+    return _decode_project_bytes(project_path, raw), raw
 
-    try:
-        document = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise _format_error("project.json 不是有效 JSON", project_path, exc) from None
 
+def _decode_project_bytes(project_path: Path, document_bytes: bytes) -> SimulationProject:
     try:
-        return _decode_project(document), document_bytes
-    except _ProjectFormatError as exc:
+        document = json.loads(
+            document_bytes.decode("utf-8"), object_pairs_hook=_unique_object,
+            parse_constant=_reject_constant,
+        )
+        return _decode_project(document)
+    except (TypeError, ValueError, OverflowError, RecursionError) as exc:
         raise _format_error("project.json 结构无效", project_path, exc) from None
 
 
-def _replace_project_text(project_path: Path, text: str) -> None:
-    temporary_path: Path | None = None
+@contextmanager
+def _project_writer(path: Path) -> Iterator[None]:
+    """Exclude cooperating writers only for the final check and replacement."""
+    guard = path.with_name(".farcel-project.lock")
     try:
-        project_path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="\n",
-            dir=project_path.parent,
-            prefix=".project-",
-            suffix=".tmp",
-            delete=False,
-        ) as stream:
-            temporary_path = Path(stream.name)
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary_path, project_path)
-        temporary_path = None
-    except OSError as exc:
-        raise _io_error("无法原子保存 project.json", project_path, exc) from None
+        guard.mkdir()
+    except FileExistsError:
+        raise EngineError(
+            ErrorCode.PROJECT_CONFLICT,
+            "项目写入锁已存在，请确认没有其他写入者后重新打开项目。",
+            {"stage": "write_lock", "path": str(path), "lock_path": str(guard), "write_state": "NOT_WRITTEN"},
+        ) from None
+    try:
+        yield
     finally:
-        if temporary_path is not None:
-            try:
-                temporary_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        try:
+            guard.rmdir()
+        except OSError:
+            # Do not turn an already committed write into a reported failure.
+            # A retained guard will block subsequent writers, never be stolen.
+            pass
 
 
-def _replace_project_text_if_unchanged(
-    project_path: Path,
-    text: str,
-    expected_sha256: str,
+def _replace_project_text(
+    project_path: Path, text: str, *, create_only: bool = False, expected_sha256: str | None = None
 ) -> None:
-    """Conditionally replace a Project document after a final digest check.
-
-    The check immediately precedes ``os.replace``. It is an optimistic guard,
-    not a claim of cross-process transactional I/O.
-    """
-
+    """All local document publishers share the same check-and-replace boundary."""
     temporary_path: Path | None = None
     replace_started = False
     try:
+        if expected_sha256 is None:
+            project_path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="\n",
-            dir=project_path.parent,
-            prefix=".project-conditional-",
-            suffix=".tmp",
-            delete=False,
+            mode="w", encoding="utf-8", newline="\n", dir=project_path.parent,
+            prefix=".project-", suffix=".tmp", delete=False,
         ) as stream:
             temporary_path = Path(stream.name)
             stream.write(text)
             stream.flush()
             os.fsync(stream.fileno())
-        if _sha256_bytes(project_path.read_bytes()) != expected_sha256:
-            raise _project_conflict_error(project_path)
-        replace_started = True
-        os.replace(temporary_path, project_path)
-        temporary_path = None
-    except EngineError:
-        raise
-    except OSError as exc:
-        error = _io_error("无法条件保存 project.json", project_path, exc)
+        with _project_writer(project_path):
+            if create_only and (project_path.exists() or project_path.is_symlink()):
+                raise _project_conflict_error(project_path)
+            if expected_sha256 is not None and _sha256_bytes(project_path.read_bytes()) != expected_sha256:
+                raise _project_conflict_error(project_path)
+            replace_started = True
+            os.replace(temporary_path, project_path)
+            temporary_path = None
+    except (OSError, ValueError) as exc:
+        if isinstance(exc, FileNotFoundError) and expected_sha256 is not None and not replace_started:
+            raise _project_conflict_error(project_path) from None
+        error = _io_error("无法保存 project.json", project_path, exc)
         raise EngineError(error.code, error.message, {
             **error.details, "write_state": "UNKNOWN" if replace_started else "NOT_WRITTEN",
         }) from None
@@ -296,38 +334,6 @@ def _write_backup_without_overwrite(
         raise _io_error("迁移备份路径已被不同内容占用", project_path, ValueError(backup_path.name))
     except OSError as exc:
         raise _io_error("无法创建 project.json 迁移备份", project_path, exc) from None
-
-
-def _replace_if_unchanged(project_path: Path, text: str, expected_sha256: str) -> None:
-    temporary_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="\n",
-            dir=project_path.parent,
-            prefix=".project-migration-",
-            suffix=".tmp",
-            delete=False,
-        ) as stream:
-            temporary_path = Path(stream.name)
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if _sha256_bytes(project_path.read_bytes()) != expected_sha256:
-            raise _io_error("迁移期间 project.json 已被修改，拒绝覆盖", project_path, ValueError("conflict"))
-        os.replace(temporary_path, project_path)
-        temporary_path = None
-    except EngineError:
-        raise
-    except OSError as exc:
-        raise _io_error("无法发布迁移后的 project.json", project_path, exc) from None
-    finally:
-        if temporary_path is not None:
-            try:
-                temporary_path.unlink(missing_ok=True)
-            except OSError:
-                pass
 
 
 def _sha256_bytes(content: bytes) -> str:
@@ -875,6 +881,6 @@ def _io_error(message: str, project_path: Path, cause: Exception) -> EngineError
 def _project_conflict_error(project_path: Path) -> EngineError:
     return EngineError(
         ErrorCode.PROJECT_CONFLICT,
-        "project.json 在登记期间已被修改，拒绝覆盖。",
-        {"path": str(project_path), "stage": "conditional_save"},
+        "project.json 已有更新，拒绝覆盖，请重新打开项目核对。",
+        {"path": str(project_path), "stage": "conditional_save", "write_state": "NOT_WRITTEN"},
     )

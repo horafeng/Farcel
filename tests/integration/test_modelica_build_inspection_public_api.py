@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from farcel import create_backend
 from farcel.application.modelica_asset_staging import build_manifest_candidate
+from farcel.infrastructure.project import LocalJsonProjectRepository
 from farcel.infrastructure.project.modelica_manifest import encode_manifest
 from farcel.contracts import (
     EngineError, ErrorCode, HistoricalHashStatus, ModelAsset, ModelicaBuildProvenance,
@@ -165,7 +166,7 @@ class ModelicaBuildInspectionPublicTests(unittest.TestCase):
             self.assert_early_rejection(self.root)
 
     def test_replacement_after_first_read_prevents_import(self) -> None:
-        self.backend.save_project(self.root, SimulationProject("p", "P"))
+        self.seed_document(SimulationProject("p", "P"))
         original = self.backend._project_repository.load_with_revision
 
         def load(root):
@@ -210,8 +211,13 @@ class ModelicaBuildInspectionPublicTests(unittest.TestCase):
         self.assertIsNone(result.metadata)
         self.assertIs(result.fmu_hash_status, HistoricalHashStatus.NOT_CHECKED)
 
+    def seed_document(self, project):
+        # Inspection fixtures deliberately include downgraded or unregistered
+        # documents that ordinary editor saves must no longer produce.
+        LocalJsonProjectRepository().save(self.root, project)
+
     def inspect_with_project(self, project):
-        self.backend.save_project(self.root, project)
+        self.seed_document(project)
         with self.read_only():
             return self.backend.inspect_project_modelica_build(self.root, BUILD_ID)
 
@@ -291,7 +297,7 @@ class ModelicaBuildInspectionPublicTests(unittest.TestCase):
     def test_reference_reparse_ancestor_stops_before_child_lookup(self) -> None:
         other = replace(self.asset, relative_path="other/model.fmu")
         (self.root / "other").mkdir()
-        self.backend.save_project(self.root, SimulationProject("p", "P", (other,)))
+        self.seed_document(SimulationProject("p", "P", (other,)))
         original = Path.lstat
 
         def lstat(path):
@@ -307,7 +313,7 @@ class ModelicaBuildInspectionPublicTests(unittest.TestCase):
     def test_changed_alias_during_import_invalidates_observation(self) -> None:
         other = replace(self.asset, relative_path="other/second.fmu")
         (self.root / "other").mkdir()
-        self.backend.save_project(self.root, SimulationProject("p", "P", (other,)))
+        self.seed_document(SimulationProject("p", "P", (other,)))
         original = self.backend._importer.load
 
         def load(path):
@@ -422,7 +428,7 @@ class ModelicaBuildInspectionPublicTests(unittest.TestCase):
         self.assertEqual((self.provenance,), self.backend.list_project_modelica_builds(self.project))
 
     def test_unregistered_hashes_are_not_verified(self) -> None:
-        self.backend.save_project(self.root, SimulationProject("p", "Project"))
+        self.seed_document(SimulationProject("p", "Project"))
         before = self.snapshot()
         result = self.backend.inspect_project_modelica_build(self.root, BUILD_ID)
         self.assertIs(result.status, ModelicaBuildStatus.PUBLISHED_UNREGISTERED)

@@ -197,6 +197,49 @@ class ValidationTests(unittest.TestCase):
                 )
                 self.assertIn("INVALID_STEP_SIZE", {i.code for i in report.issues})
 
+    def test_invalid_timing_never_enters_unsafe_alignment_arithmetic(self) -> None:
+        engine = FarcelEngine(Mock())
+        configs = [
+            SimulationConfig(communication_step=s, output_interval=0.1,
+                             input_schedule=(InputUpdate(0.5),))
+            for s in (0, -1, True, float("nan"), float("inf"), 5e-324, 10**400)
+        ] + [
+            SimulationConfig(communication_step=5e-324),
+            SimulationConfig(stop_time=2e-310, communication_step=1e-310, output_interval=1.0),
+            SimulationConfig(start_time="bad", input_schedule=(InputUpdate(0.5),)),
+            SimulationConfig(stop_time=None, input_schedule=(InputUpdate(0.5),)),
+            SimulationConfig(start_time=-1e308, stop_time=1e308),
+        ]
+        for config in configs:
+            with self.subTest(config=config):
+                with self.assertRaises(EngineError) as raised:
+                    engine.validate_config(metadata(), config)
+                self.assertIs(raised.exception.code, ErrorCode.CONFIG_ERROR)
+                self.assertTrue(raised.exception.details["issues"])
+
+    def test_small_finite_step_is_valid_when_ratios_are_finite(self) -> None:
+        config = SimulationConfig(stop_time=2e-310, communication_step=1e-310)
+        self.assertTrue(validate_config(metadata(), config).is_valid)
+
+    def test_zero_step_reports_config_error_before_alignment_checks(self) -> None:
+        engine = FarcelEngine(Mock())
+        for interval, schedule in (
+            (0.1, ()),
+            (None, (InputUpdate(0.5),)),
+            (0.1, (InputUpdate(0.5),)),
+        ):
+            with self.subTest(interval=interval, schedule=schedule):
+                config = SimulationConfig(
+                    communication_step=0.0, output_interval=interval, input_schedule=schedule
+                )
+                with self.assertRaises(EngineError) as raised:
+                    engine.validate_config(metadata(), config)
+                self.assertIs(raised.exception.code, ErrorCode.CONFIG_ERROR)
+                self.assertEqual(
+                    [(i["field"], i["code"]) for i in raised.exception.details["issues"]],
+                    [("communication_step", "INVALID_STEP_SIZE")],
+                )
+
     def test_rejects_unknown_parameter(self) -> None:
         report = validate_config(
             metadata(), SimulationConfig(parameters={"missing": 1.0})

@@ -62,7 +62,8 @@ class ModelicaAssetStagingServiceTests(unittest.TestCase):
         self.root = Path(self._temporary_directory.name) / "Project"
         self.root.mkdir()
         self.project_json = self.root / "project.json"
-        self.project_json.write_bytes(b'{"schema_version":"1.0"}\n')
+        self.project = SimulationProject("project", "项目", schema_version="1.1")
+        create_backend().save_project(self.root, self.project)
         self.source = Path(self._temporary_directory.name) / "FirstOrder.mo"
         self.source.write_text("model FirstOrder end FirstOrder;", encoding="utf-8")
 
@@ -114,8 +115,7 @@ class ModelicaAssetStagingServiceTests(unittest.TestCase):
 
     def test_default_project_compilation_registers_four_entry_package(self) -> None:
         backend = create_backend()
-        project = SimulationProject("project", "项目", schema_version="1.1")
-        backend.save_project(self.root, project)
+        project = backend.open_project(self.root)
         with patch("farcel.infrastructure.openmodelica.compiler.OpenModelicaCompiler.compile", _Compiler().compile):
             registered = backend.compile_project_modelica(project, self._request())
         self.assertEqual(registered.project, backend.open_project(self.root))
@@ -199,8 +199,7 @@ class ModelicaAssetStagingServiceTests(unittest.TestCase):
 
     def check_failed_registration(self, path, mutate, expected):
         backend = create_backend()
-        project = SimulationProject("p", "Project", schema_version="1.1")
-        backend.save_project(self.root, project)
+        project = backend.open_project(self.root)
         before = self.project_json.read_bytes()
         service = backend._project_modelica_service
         validate = service._validator.validate

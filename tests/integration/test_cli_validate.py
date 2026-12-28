@@ -13,6 +13,18 @@ class ValidateCliIntegrationTests(unittest.TestCase):
     sample = FMU_FIXTURES / "VanDerPol.fmu"
 
     @unittest.skipUnless(sample.is_file(), "workspace Reference FMU is unavailable")
+    def test_zero_step_with_output_interval_returns_stable_issue(self) -> None:
+        stderr = StringIO()
+        with redirect_stderr(stderr):
+            exit_code = main([
+                "validate", str(self.sample), "--step-size", "0", "--output-interval", "0.1",
+            ])
+        self.assertEqual(exit_code, 1)
+        self.assertIn("CONFIG_ERROR", stderr.getvalue())
+        self.assertIn("INVALID_STEP_SIZE", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+    @unittest.skipUnless(sample.is_file(), "workspace Reference FMU is unavailable")
     def test_validates_real_fmu_configuration(self) -> None:
         stdout = StringIO()
         with redirect_stdout(stdout):

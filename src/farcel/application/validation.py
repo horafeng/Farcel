@@ -124,6 +124,9 @@ def validate_config(
             issues.append(
                 ValidationIssue(field, "INVALID_INPUT_TIME", "input update time 必须是有限数值")
             )
+        elif not (_is_finite_number(config.start_time) and _is_finite_number(config.stop_time)):
+            # validate_timing_config already reported the invalid bounds.
+            continue
         elif not (config.start_time <= update.time < config.stop_time):
             issues.append(
                 ValidationIssue(
@@ -140,9 +143,11 @@ def validate_config(
                     "input_schedule 时间必须严格递增",
                 )
             )
-        elif _is_finite_number(config.communication_step):
-            step_index = (update.time - config.start_time) / config.communication_step
-            if not math.isclose(step_index, round(step_index), rel_tol=0.0, abs_tol=1e-9):
+        elif _is_valid_step(config.communication_step):
+            step_index = (float(update.time) - float(config.start_time)) / config.communication_step
+            if not math.isfinite(step_index) or not math.isclose(
+                step_index, round(step_index), rel_tol=0.0, abs_tol=1e-9
+            ):
                 issues.append(
                     ValidationIssue(
                         field,
@@ -212,12 +217,16 @@ def validate_timing_config(
                 "start_time 必须小于 stop_time",
             )
         )
-    if not _is_finite_number(communication_step) or communication_step <= 0:
+    valid_step = _is_valid_step(communication_step)
+    if (valid_step and _is_finite_number(start_time) and _is_finite_number(stop_time)
+            and start_time < stop_time):
+        valid_step = math.isfinite((float(stop_time) - float(start_time)) / communication_step)
+    if not valid_step:
         issues.append(
             ValidationIssue(
                 "communication_step",
                 "INVALID_STEP_SIZE",
-                "communication step size 必须是大于 0 的有限数值",
+                "通信步长必须为正且有限，仿真时长与步长的比值必须有限",
             )
         )
     if output_interval is not None and (
@@ -230,9 +239,9 @@ def validate_timing_config(
                 "输出间隔必须是大于 0 的有限数值",
             )
         )
-    elif output_interval is not None and _is_finite_number(communication_step):
+    elif output_interval is not None and valid_step:
         sample_step_ratio = output_interval / communication_step
-        if not math.isclose(
+        if not math.isfinite(sample_step_ratio) or not math.isclose(
             sample_step_ratio,
             round(sample_step_ratio),
             rel_tol=0.0,
@@ -647,9 +656,14 @@ _INTEGER_TYPE_RANGES = {
 }
 
 
+def _is_valid_step(value: Any) -> bool:
+    return _is_finite_number(value) and value > 0
+
+
 def _is_finite_number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(float(value))
-    )
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False

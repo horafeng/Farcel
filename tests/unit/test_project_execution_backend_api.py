@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 from farcel.application.engine import FarcelEngine
 from farcel.contracts import (
     EngineError,
+    ProjectRevision,
     ErrorCode,
     GraphSimulationResult,
     ProjectRunRecord,
@@ -22,6 +23,13 @@ class _Importer:
 class _ProjectRepository:
     def load(self, project_root: Path) -> SimulationProject:
         raise AssertionError("run_project_case must not reload project.json")
+
+    def prepare_edit(self, root, project, *, expected_revision):
+        return project, self.commit
+
+    @staticmethod
+    def commit(updated):
+        return ProjectRevision(updated, "a" * 64)
 
     def save(self, project_root: Path, project: SimulationProject) -> None:
         pass
@@ -52,7 +60,7 @@ class ProjectExecutionBackendApiTests(unittest.TestCase):
         project_service = Mock()
         project_service.run_case.return_value = result
         persistence = Mock()
-        persistence.persist_run.return_value = (updated_project, _record())
+        persistence.persist_revision.return_value = (ProjectRevision(updated_project, "a" * 64), _record())
 
         with patch(
             "farcel.application.engine.ProjectService", return_value=project_service
@@ -71,15 +79,15 @@ class ProjectExecutionBackendApiTests(unittest.TestCase):
         self.assertEqual(actual, (updated_project, _record(), result))
         project_service_type.assert_called_once_with(engine._project_validator, engine.run_graph)
         project_service.run_case.assert_called_once_with(
-            Path("project-root"),
+            Path("project-root").absolute(),
             project,
             "case-1",
             control=control,
             on_progress=on_progress,
         )
         persistence_type.assert_called_once_with(project_repository, artifact_repository)
-        persistence.persist_run.assert_called_once_with(
-            Path("project-root"), project, "case-1", result
+        persistence.persist_revision.assert_called_once_with(
+            Path("project-root").absolute(), project, "case-1", result, commit=project_repository.commit
         )
 
     def test_execution_happens_before_persistence(self) -> None:
@@ -96,8 +104,8 @@ class ProjectExecutionBackendApiTests(unittest.TestCase):
             call_log.append("project-run") or result
         )
         persistence = Mock()
-        persistence.persist_run.side_effect = lambda *args: (
-            call_log.append("persist-run") or (project, _record())
+        persistence.persist_revision.side_effect = lambda *args, **kwargs: (
+            call_log.append("persist-run") or (ProjectRevision(project, "a" * 64), _record())
         )
 
         with patch("farcel.application.engine.ProjectService", return_value=project_service), patch(
@@ -153,7 +161,7 @@ class ProjectExecutionBackendApiTests(unittest.TestCase):
         successful_service = Mock()
         successful_service.run_case.return_value = _result()
         failing_persistence = Mock()
-        failing_persistence.persist_run.side_effect = persistence_error
+        failing_persistence.persist_revision.side_effect = persistence_error
         with patch("farcel.application.engine.ProjectService", return_value=successful_service), patch(
             "farcel.application.engine.ProjectRunPersistenceService",
             return_value=failing_persistence,
@@ -175,7 +183,7 @@ class ProjectExecutionBackendApiTests(unittest.TestCase):
         project_service = Mock()
         project_service.run_case.return_value = result
         persistence = Mock()
-        persistence.persist_run.return_value = (updated_project, _record(SimulationState.STOPPED))
+        persistence.persist_revision.return_value = (ProjectRevision(updated_project, "a" * 64), _record(SimulationState.STOPPED))
 
         with patch("farcel.application.engine.ProjectService", return_value=project_service), patch(
             "farcel.application.engine.ProjectRunPersistenceService", return_value=persistence
@@ -183,7 +191,7 @@ class ProjectExecutionBackendApiTests(unittest.TestCase):
             actual = engine.run_project_case("root", project, "case-1")
 
         self.assertIs(actual[2], result)
-        persistence.persist_run.assert_called_once_with(Path("root"), project, "case-1", result)
+        persistence.persist_revision.assert_called_once_with(Path("root").absolute(), project, "case-1", result, commit=_ProjectRepository.commit)
 
     def test_five_six_and_seven_argument_construction_remain_compatible(self) -> None:
         importer = _Importer()

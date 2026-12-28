@@ -46,7 +46,8 @@ class ProjectModelicaService:
         root = _request_root(request)
         revision = self._repository.load_with_revision(root)
         _require_schema_1_1(project)
-        if revision.project != project:
+        encode_digest = self._repository.encoded_document_sha256
+        if encode_digest(revision.project) != encode_digest(project):
             raise EngineError(
                 ErrorCode.PROJECT_CONFLICT,
                 "调用者持有的 Project 已过期，拒绝覆盖最新 project.json。",

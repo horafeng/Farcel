@@ -32,7 +32,7 @@ from farcel.application.project_batch import ProjectBatchService
 from farcel.application.project_comparison import ProjectRunComparisonService
 from farcel.application.project_service import ProjectService
 from farcel.application.project_validation import ProjectValidator
-from farcel.application.validation import resolve_execution_interface, validate_config
+from farcel.application.validation import resolve_execution_interface, validate_config, validate_timing_config
 from farcel.contracts.errors import EngineError, ErrorCode
 from farcel.contracts.models import (
     InterfaceType,
@@ -72,6 +72,7 @@ from farcel.contracts.graph import (
 )
 from farcel.contracts.distributed import ExecutionPlan, PlacementKind
 from farcel.contracts.project import (
+    ProjectRevision,
     ProjectRunRecord,
     ProjectSchemaMigrationResult,
     SimulationProject,
@@ -83,7 +84,9 @@ from farcel.contracts.run_control import RunControl
 from farcel.contracts.ports import (
     ModelExchangeSessionFactory,
     ModelImporter,
+    ProjectEditRepository,
     ProjectRepository,
+    ProjectRevisionRepository,
     ProjectRunArtifactRepository,
     GraphResultExporter,
     ResultExporter,
@@ -103,6 +106,22 @@ class _SessionRecord:
     state: SimulationState = SimulationState.CREATED
     current_time: float = 0.0
     next_input_update: int = 0
+
+
+def _project_root(value: str | Path) -> Path:
+    """Anchor relative roots once without resolving links or collapsing '..'."""
+    try:
+        path = Path(value)
+        if not path.is_absolute():
+            if path.anchor:
+                raise ValueError("不支持依赖当前盘符的路径")
+            path = Path.cwd() / path
+        if "\x00" in str(path):
+            raise ValueError("路径包含空字符")
+        return path
+    except (TypeError, ValueError, OSError, RuntimeError) as exc:
+        raise EngineError(ErrorCode.CONFIG_ERROR, "project_root 必须是可解析的目录路径。",
+                          {"field": "project_root", "diagnostic": str(exc)}) from None
 
 
 class FarcelEngine:
@@ -195,7 +214,7 @@ class FarcelEngine:
         if self._project_schema_migration_service is None:
             raise EngineError(ErrorCode.NOT_IMPLEMENTED, "未配置 Project schema 迁移服务。")
         return self._project_schema_migration_service.migrate_1_0_to_1_1(
-            Path(project_root)
+            _project_root(project_root)
         )
 
     def list_project_modelica_builds(
@@ -275,18 +294,34 @@ class FarcelEngine:
 
     def open_project(self, project_root: str | Path) -> SimulationProject:
         repository = self._require_project_repository()
-        return repository.load(Path(project_root))
+        return repository.load(_project_root(project_root))
+
+    def open_project_with_revision(self, project_root: str | Path) -> ProjectRevision:
+        """Read the project and its original document SHA-256 in one operation."""
+        repository = self._require_project_repository()
+        if not isinstance(repository, ProjectRevisionRepository):
+            raise EngineError(ErrorCode.NOT_IMPLEMENTED, "项目仓储不支持版本读取")
+        return repository.load_with_revision(_project_root(project_root))
+
+    def _edit_repository(self) -> ProjectEditRepository:
+        repository = self._require_project_repository()
+        if not isinstance(repository, ProjectEditRepository):
+            raise EngineError(ErrorCode.NOT_IMPLEMENTED, "项目仓储不支持条件写入")
+        return repository
 
     def save_project(
-        self, project_root: str | Path, project: SimulationProject
-    ) -> None:
-        repository = self._require_project_repository()
-        repository.save(Path(project_root), project)
+        self, project_root: str | Path, project: SimulationProject, *,
+        expected_revision: str | None = None,
+    ) -> ProjectRevision:
+        snapshot, commit = self._edit_repository().prepare_edit(
+            _project_root(project_root), project, expected_revision=expected_revision
+        )
+        return commit(snapshot)
 
     def validate_project(
         self, project_root: str | Path, project: SimulationProject
     ) -> ValidationReport:
-        report = self._project_validator.validate(Path(project_root), project)
+        report = self._project_validator.validate(_project_root(project_root), project)
         if not report.is_valid:
             raise EngineError(
                 ErrorCode.CONFIG_ERROR,
@@ -328,7 +363,7 @@ class FarcelEngine:
                 },
             )
 
-        artifact = repository.load(Path(project_root), record.result_path)
+        artifact = repository.load(_project_root(project_root), record.result_path)
         self._validate_project_run_artifact(project, record, artifact)
         return artifact
 
@@ -338,23 +373,46 @@ class FarcelEngine:
         project: SimulationProject,
         case_id: str,
         *,
+        expected_revision: str | None = None,
         control: RunControl | None = None,
         on_progress: Callable[[RunProgress], None] | None = None,
     ) -> tuple[SimulationProject, ProjectRunRecord, GraphSimulationResult]:
-        project_repository = self._require_project_repository()
-        artifact_repository = self._require_project_run_artifact_repository()
-        root = Path(project_root)
-        result = ProjectService(self._project_validator, self.run_graph).run_case(
-            root,
-            project,
-            case_id,
-            control=control,
-            on_progress=on_progress,
+        revision, record, result = self._run_project_case(
+            _project_root(project_root), project, case_id, expected_revision, control, on_progress
         )
-        updated_project, record = ProjectRunPersistenceService(
-            project_repository, artifact_repository
-        ).persist_run(root, project, case_id, result)
-        return updated_project, record, result
+        return revision.project, record, result
+
+    def _run_project_case(
+        self, root: Path, project: SimulationProject, case_id: str, expected_revision: str | None,
+        control: RunControl | None, on_progress: Callable[[RunProgress], None] | None,
+    ) -> tuple[ProjectRevision, ProjectRunRecord, GraphSimulationResult]:
+        repository = self._edit_repository()
+        artifacts = self._require_project_run_artifact_repository()
+        # Invalid timing must retain CONFIG_ERROR even when it cannot be encoded.
+        for case in project.simulation_cases:
+            config = case.config
+            issues = validate_timing_config(
+                config.schema_version, config.start_time, config.stop_time,
+                config.communication_step, config.output_interval,
+            )
+            if issues:
+                raise EngineError(ErrorCode.CONFIG_ERROR, "项目时间配置无效",
+                                  self._validation_report_details(ValidationReport(issues)))
+        try:
+            snapshot, commit = repository.prepare_edit(root, project, expected_revision=expected_revision)
+        except EngineError as error:
+            # A non-serializable configuration (e.g. NaN in an input schedule)
+            # must still report the validator's original field and issue code.
+            if error.code == ErrorCode.PROJECT_FORMAT_ERROR:
+                self.validate_project(root, project)
+            raise
+        result = ProjectService(self._project_validator, self.run_graph).run_case(
+            root, snapshot, case_id, control=control, on_progress=on_progress,
+        )
+        revision, record = ProjectRunPersistenceService(repository, artifacts).persist_revision(
+            root, snapshot, case_id, result, commit=commit
+        )
+        return revision, record, result
 
     def run_project_cases(
         self,
@@ -362,15 +420,23 @@ class FarcelEngine:
         project: SimulationProject,
         case_ids: tuple[str, ...],
         *,
+        expected_revision: str | None = None,
         control: RunControl | None = None,
         on_progress: Callable[[ProjectBatchProgress], None] | None = None,
     ) -> ProjectBatchRunResult:
-        return ProjectBatchService(self.run_project_case).run(
-            project_root,
-            project,
-            case_ids,
-            control=control,
-            on_progress=on_progress,
+        root = _project_root(project_root)
+
+        def run_next(project_root, current, case_id, *, control, on_progress):
+            nonlocal expected_revision
+            revision, record, result = self._run_project_case(
+                root, current, case_id, expected_revision, control, on_progress
+            )
+            # Never refresh from disk between items: another writer could win.
+            expected_revision = revision.document_sha256
+            return revision.project, record, result
+
+        return ProjectBatchService(run_next).run(
+            root, project, case_ids, control=control, on_progress=on_progress,
         )
 
     def compare_project_runs(
